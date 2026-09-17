@@ -1,0 +1,164 @@
+# Deimos
+
+Objects with custody.
+
+**Deimos** is the project: a small store with a long horizon. On the LAN it
+speaks S3. Across a conjunction it is allowed to wait. The IPN future is a
+promise of the model, not a sticker on v1.
+
+**MinOW** (*Minimal Object Works*) is the package and the spoken name.
+Not MinIO. Small daemon. Sharp teeth. ISC water.
+
+**objd** is what `ps` shows.
+
+```
+rclone <-> MinOW (objd) <-> disks here
+                 \
+                  \  later: bundles, custody, the next pass
+                   \-> Deimos over IPN
+```
+
+S3 when you share a clock. Bundles when you share a solar system.
+
+## Status
+
+Pre-software. This README is the tape measure. Implementation follows
+`PLAN.md`. Measure twice. Cut once. Run `regress` three times.
+
+## Why
+
+MinIO's license got sharp. RustFS is a fine animal if you like waiting on
+cargo and reading someone else's engine. This one is yours:
+
+- ISC, one page, OpenBSD-shaped
+- Perl control plane, C data plane (`libobj`)
+- Privilege-separated processes, not one fat address space
+- Builds in seconds
+- rclone is the first customer, not a slide deck
+
+Not a port of RustFS or MinIO. S3 is a public protocol. Behavior comes
+from that protocol and from tests. If you only know a quirk because you
+opened another vendor's tree, write a failing test and implement the
+behavior.
+
+## Names
+
+| Name | Role |
+|------|------|
+| Deimos | Project. Delay domains. IPN when the sky allows. |
+| MinOW | Package, README grin, what you tell a human. |
+| objd | Parent daemon. Forks the rest. |
+| libobj | C core: SigV4, checksums, I/O, sendfile. Later: EC, bundles. |
+| objctl | Admin. Status, reload, no poetry. |
+
+A **cache** is a MinOW node with short RTT. A **depot** is a Deimos node
+that may not see peers for hours. v1 is a cache that is honest about
+becoming a depot.
+
+## v1 (this pond)
+
+One host. One or more local disks. Path-style S3.
+
+- PUT, GET, HEAD, DELETE
+- ListObjectsV2 (prefix, delimiter, paging)
+- Multipart happy path
+- AWS SigV4
+- rclone `copy` / `check` / `lsjson` / `deletefile`
+
+Not v1: cluster heal, KMS cathedral, notifications, pretending to be
+us-east-1, Bundle Protocol on the wire.
+
+## Later (the horizon)
+
+- Regions as delay domains: `earth`, `lunar`, `mars`, `transit`
+- Immutable versions for anything that leaves the hill
+- Custody, not "the AZ said it is fine"
+- `deimos-s3` for the LAN, `deimos-bp` for IPN
+- Destination on the object, not a hope in a comment
+
+Overwrite-in-place is a terrestrial convenience. Interplanetary objects
+travel as "version N arrived," not "two planets mutated key K."
+
+## Architecture
+
+```
+rclone / aws-cli
+        |
+     objd net     HTTP, sockets, no data files
+        | imsg (control only, 16KiB cap)
+        +-- objd acl        authz, no object bytes
+        +-- objd storage    disks + libobj
+                |
+             libobj         HMAC, CRC, pwrite, sendfile
+```
+
+Rules that do not flex:
+
+- Object bytes never enter a Perl SV
+- `imsg` is control, never payload
+- Net does not open data files. Storage does not listen on :9000
+- OpenBSD: `pledge` and `unveil` per role
+- Inflight I/O from a fixed C buffer pool. Pool empty means stop reading
+- Metadata is packed records, not a hash dumped in a folder
+
+Perl stays where it is good: parent, policy, admin, HA decisions.
+Tight loops stay in C. If a profile shows Perl copying an 8MiB GET, the
+build is wrong.
+
+## Build
+
+OpenBSD first. Linux later if it behaves.
+
+```
+make
+make regress          # once is luck
+make regress          # twice is data
+make regress          # three times is a store
+```
+
+`objd` should come up on `127.0.0.1:9000` without a toolchain sermon.
+
+## rclone
+
+```
+[minow]
+type = s3
+provider = Other
+access_key_id = minow
+secret_access_key = change-me
+endpoint = http://127.0.0.1:9000
+force_path_style = true
+acl = private
+```
+
+```
+rclone mkdir minow:regress
+rclone copy testdata/ minow:regress/
+rclone check testdata/ minow:regress/
+```
+
+If rclone is unhappy, objd is wrong. `warp` comes after this is boring.
+
+## Regress
+
+See `regress/`. New behavior gets a test named after the bug it would
+become, not the feature it pretends to be.
+
+Crash after a 200 must GET. Crash before a 200 must 404, no ghosts.
+Two PUTs on one key must not tear. RSS must not grow with object size
+on the net process. Secrets stay out of logs.
+
+## License
+
+ISC on original code. Copyright on every file.
+
+Third-party C keeps its own license under `deps/`. Do not copy foreign
+engines into this tree.
+
+## Talk
+
+Deimos is why the buckets may wait out a conjunction.
+MinOW is what you install.
+objd is the daemon that serves.
+
+Daemon, not demon. Background process. Does the work.
