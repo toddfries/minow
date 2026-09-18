@@ -4,7 +4,8 @@
 
 use strict;
 use warnings;
-use Socket;
+use Socket qw(AF_UNIX SOCK_STREAM);
+use IO::Socket::UNIX;
 use IO::Handle;
 use POSIX qw(setsid setuid setgid getpwnam);
 
@@ -18,6 +19,7 @@ my $USER = $ENV{OBJD_USER} // "_stash";
 my $DATA_DIR = $ENV{OBJD_DATA_DIR} // "/var/minow";
 my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
 my $POOL_COUNT = $ENV{OBJD_POOL_COUNT} // 128;
+my $FSYNC_DATA = $ENV{OBJD_FSYNC_DATA} // 1;
 
 # Process tracking
 my %children;
@@ -26,53 +28,61 @@ my @socket_pairs;
 # Signal handling
 $SIG{TERM} = $SIG{INT} = sub { shutdown_all(); exit 0; };
 $SIG{CHLD} = sub { reap_children() };
+$SIG{HUP}  = sub { reload_config() };
 
-# Create socket pairs for imsg
+# Create socket pairs for imsg using pipe() - simpler and more reliable
 sub create_socketpair {
-    my ($parent, $child) = (IO::Socket::UNIX->newpair(AF_UNIX, SOCK_SEQPACKET, 0))
-        or die "socketpair: $!";
-    return ($parent, $child);
+    my ($parent_rd, $child_wr, $child_rd, $parent_wr);
+    pipe($parent_rd, $child_wr) or die "pipe: $!";
+    pipe($child_rd, $parent_wr) or die "pipe: $!";
+    
+    # Return parent read/write handles and child read/write handles
+    # Parent reads from parent_rd, writes to parent_wr
+    # Child reads from child_rd, writes to child_wr
+    return ($parent_rd, $child_wr, $child_rd, $parent_wr);
 }
 
 # Launch a child process
 sub launch_child {
-    my ($name, $script, $child_sock) = @_;
+    my ($name, $script, $parent_rd, $child_wr, $child_rd, $parent_wr) = @_;
     
     my $pid = fork();
     die "fork: $!" unless defined $pid;
     
     if ($pid == 0) {
-        # Child process
-        close $child_sock;  # We don't need the parent's end
-        # Redirect stdin/stdout to socket for imsg
-        open(STDIN, "<&=" . fileno($child_sock)) or die "dup2 stdin: $!";
-        open(STDOUT, ">&=" . fileno($child_sock)) or die "dup2 stdout: $!";
+        # Child process: read from child_rd, write to child_wr
+        close $parent_rd;
+        close $parent_wr;
+        open(STDIN, "<&=" . fileno($child_rd)) or die "dup2 stdin: $!";
+        open(STDOUT, ">&=" . fileno($child_wr)) or die "dup2 stdout: $!";
         exec($^X, $script) or die "exec $script: $!";
     }
     
-    # Parent process
-    $children{$name} = { pid => $pid, sock => $child_sock };
-    push @socket_pairs, $child_sock;
+    # Parent process: read from parent_rd, write to parent_wr
+    close $child_rd;
+    close $child_wr;
+    $children{$name} = { pid => $pid, sock_rd => $parent_rd, sock_wr => $parent_wr };
+    push @socket_pairs, $parent_rd, $parent_wr;
     print "Launched $name (pid $pid)\n";
     return $pid;
 }
 
-# Send imsg to child
+# imsg protocol: 4-byte length (network order) + payload
+# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=ERROR, 5=SHUTDOWN
 sub send_imsg {
-    my ($sock, $type, $data) = @_;
+    my ($sock_wr, $type, $data) = @_;
     my $msg = pack("N N/a*", $type, $data // "");
-    print $sock $msg;
+    print $sock_wr $msg;
 }
 
-# Receive imsg from child
 sub recv_imsg {
-    my ($sock) = @_;
+    my ($sock_rd) = @_;
     my $hdr;
-    return unless read($sock, $hdr, 4) == 4;
+    return unless read($sock_rd, $hdr, 4) == 4;
     my ($len) = unpack("N", $hdr);
-    return if $len > 16384;  # 16KiB cap
+    return if $len > 16384;
     my $data;
-    return unless read($sock, $data, $len) == $len;
+    return unless read($sock_rd, $data, $len) == $len;
     return $data;
 }
 
@@ -93,12 +103,33 @@ sub reap_children {
 sub shutdown_all {
     print "Shutting down...\n";
     for my $name (keys %children) {
+        send_imsg($children{$name}{sock_wr}, 5, "");  # SHUTDOWN
         kill TERM => $children{$name}{pid};
     }
     sleep 1;
     for my $name (keys %children) {
         kill KILL => $children{$name}{pid};
     }
+}
+
+# Reload config (SIGHUP)
+sub reload_config {
+    print "Reloading config...\n";
+    my $config = build_config();
+    for my $name (keys %children) {
+        send_imsg($children{$name}{sock}, 1, $config);  # CONFIG
+    }
+}
+
+# Build config payload
+sub build_config {
+    return join("\0",
+        "data_dir=$DATA_DIR",
+        "buf_size=$BUF_SIZE",
+        "pool_count=$POOL_COUNT",
+        "fsync_data=$FSYNC_DATA",
+        ""
+    );
 }
 
 # Drop privileges
@@ -128,35 +159,29 @@ if (!($ENV{OBJD_FOREGROUND} // 0)) {
     open STDERR, ">", "/dev/null";
 }
 
-# Create socket pairs for each child
-my ($net_parent, $net_child) = create_socketpair();
-my ($acl_parent, $acl_child) = create_socketpair();
-my ($storage_parent, $storage_child) = create_socketpair();
-my ($log_parent, $log_child) = create_socketpair();
+# Create socket pairs for each child (4 handles each)
+my ($net_pr, $net_cw, $net_cr, $net_pw) = create_socketpair();
+my ($acl_pr, $acl_cw, $acl_cr, $acl_pw) = create_socketpair();
+my ($sto_pr, $sto_cw, $sto_cr, $sto_pw) = create_socketpair();
+my ($log_pr, $log_cw, $log_cr, $log_pw) = create_socketpair();
 
 # Launch children
-launch_child("net", "net/net.pl", $net_child);
-launch_child("acl", "acl/acl.pl", $acl_child);
-launch_child("storage", "storage/storage.pl", $storage_child);
-launch_child("log", "log/log.pl", $log_child);
+launch_child("net", "net/net.pl", $net_pr, $net_cw, $net_cr, $net_pw);
+launch_child("acl", "acl/acl.pl", $acl_pr, $acl_cw, $acl_cr, $acl_pw);
+launch_child("storage", "storage/storage.pl", $sto_pr, $sto_cw, $sto_cr, $sto_pw);
+launch_child("log", "log/log.pl", $log_pr, $log_cw, $log_cr, $log_pw);
 
 # Drop privileges
 drop_privs($USER);
 
-# Send config to children
-my $config = join("\0",
-    "data_dir=$DATA_DIR",
-    "buf_size=$BUF_SIZE",
-    "pool_count=$POOL_COUNT",
-    ""
-);
-send_imsg($net_parent, 1, $config);      # CONFIG
-send_imsg($acl_parent, 1, $config);
-send_imsg($storage_parent, 1, $config);
-send_imsg($log_parent, 1, $config);
+# Send config to children (write to parent_wr handles)
+my $config = build_config();
+send_imsg($net_pw, 1, $config);      # CONFIG
+send_imsg($acl_pw, 1, $config);
+send_imsg($sto_pw, 1, $config);
+send_imsg($log_pw, 1, $config);
 
-# Main loop - handle admin commands (stashctl)
-# For now just wait for signals
+# Main loop - handle admin commands from stashctl
 print "objd running (pid $$)\n";
 while (1) {
     sleep 60;
