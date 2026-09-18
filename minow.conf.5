@@ -1,0 +1,107 @@
+.\" $OpenBSD$
+.\" minow.conf - MinOW configuration file
+.\" Copyright (c) 2024
+.\"
+.\" Permission to use, copy, modify, and distribute this software for any
+.\" purpose with or without fee is hereby granted, provided that the above
+.\" copyright notice and this permission notice appear in all copies.
+.\"
+.\" THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+.\" WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+.\" MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+.\" ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+.\" WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+.\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+.\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+.Dd $Mdocdate$
+.Dt MINOW.CONF 5
+.Os
+.Sh NAME
+.Nm minow.conf
+.Nd MinOW configuration file
+.Sh SYNOPSIS
+.Nm /etc/minow.conf
+.Sh DESCRIPTION
+The
+.Nm minow.conf
+file configures the
+.Xr objd 8
+daemon.  The file uses a simple
+.Em key = value
+format, one per line.  Lines starting with
+.Ql #
+are comments.  Empty lines are ignored.
+
+Configuration can also be provided via environment variables which take
+precedence over the file.
+
+The following keys are recognized:
+.Bl -tag -width OBJD_POOL_COUNT
+.It Ic listen = Ar address:port
+Listen address and port.
+Default: 127.0.0.1:9000
+.It Ic user = Ar username
+Unprivileged user for child processes.
+Default: _stash
+.It Ic data_dir = Ar path
+Root directory for bucket data.
+Default: /var/minow
+.It Ic buf_size = Ar bytes
+Buffer pool buffer size.
+Default: 65536
+.It Ic pool_count = Ar count
+Buffer pool count.
+Default: 128
+.It Ic fsync_data = Ar 0|1
+Fsync after each write.
+Default: 1
+.El
+.Sh EXAMPLES
+.Pp
+.Dl # /etc/minow.conf
+.Dl listen = 127.0.0.1:9000
+.Dl user = _stash
+.Dl data_dir = /var/minow
+.Dl buf_size = 65536
+.Dl pool_count = 128
+.Dl fsync_data = 1
+.Sh ENVIRONMENT
+The following environment variables override the configuration file:
+.Bl -tag -width OBJD_POOL_COUNT
+.It Ev OBJD_LISTEN
+Equivalent to
+.Ic listen
+.It Ev OBJD_USER
+Equivalent to
+.Ic user
+.It Ev OBJD_DATA_DIR
+Equivalent to
+.Ic data_dir
+.It Ev OBJD_BUF_SIZE
+Equivalent to
+.Ic buf_size
+.It Ev OBJD_POOL_COUNT
+Equivalent to
+.Ic pool_count
+.It Ev OBJD_FSYNC_DATA
+Equivalent to
+.Ic fsync_data
+.It Ev OBJD_FOREGROUND
+If set, run
+.Xr objd 8
+in foreground.
+.El
+.Sh FILES
+.Bl -tag -width /etc/minow.conf
+.It Pa /etc/minow.conf
+Default configuration file location
+.El
+.Sh SEE ALSO
+.Xr objd 8 ,
+.Xr stashctl 8
+.Sh HISTORY
+The
+.Nm minow.conf
+file format first appeared in 2024 as part of the MinOW project.
+.Sh AUTHORS
+Todd Fries <todd@fries.net>

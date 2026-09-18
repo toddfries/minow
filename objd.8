@@ -1,0 +1,116 @@
+.\" $OpenBSD$
+.\" objd - Minimal Object Works parent daemon
+.\" Copyright (c) 2024
+.\"
+.\" Permission to use, copy, modify, and distribute this software for any
+.\" purpose with or without fee is hereby granted, provided that the above
+.\" copyright notice and this permission notice appear in all copies.
+.\"
+.\" THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+.\" WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+.\" MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+.\" ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+.\" WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+.\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+.\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+.Dd $Mdocdate$
+.Dt OBJD 8
+.Os
+.Sh NAME
+.Nm objd
+.Nd Minimal Object Works parent daemon
+.Sh SYNOPSIS
+.Nm objd
+.Op Fl f
+.Sh DESCRIPTION
+The
+.Nm objd
+utility is the parent daemon for MinOW (Minimal Object Works), an
+S3-compatible object storage server.  It manages privilege-separated
+child processes for network, authorization, and storage operations.
+
+The daemon speaks the S3 protocol via path-style requests on the
+configured listen address.  The first and primary client is
+.Xr rclone 1 .
+
+.Nm objd
+forks four child processes communicating via
+.Xr imsg 3 -style
+message passing over
+.Xr socketpair 2 :
+.Bl -bullet
+.It net
+HTTP/S3 protocol handling, SigV4 verification
+.It acl
+Authorization decisions
+.It storage
+Disk I/O via libstash
+.It log
+Centralized logging
+.El
+
+The parent process retains root privileges only for binding the listen
+socket and forking children; all children drop to the unprivileged
+.Em _stash
+user.
+
+The storage layer uses
+.Nm libstash
+for all hot-path operations: HMAC-SHA256 (via LibreSSL), CRC64-NVME,
+xxHash, packed metadata, and buffer-pooled I/O.  Object bytes never
+enter Perl scalars.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl f
+Run in foreground; do not daemonize.  Useful for debugging and
+supervision via
+.Xr rcctl 8 .
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width OBJD_LISTEN
+.It Ev OBJD_LISTEN
+Listen address and port.
+Default: 127.0.0.1:9000
+.It Ev OBJD_USER
+Unprivileged user for child processes.
+Default: _stash
+.It Ev OBJD_DATA_DIR
+Root directory for bucket data.
+Default: /var/minow
+.It Ev OBJD_BUF_SIZE
+Buffer pool buffer size in bytes.
+Default: 65536
+.It Ev OBJD_POOL_COUNT
+Buffer pool count.
+Default: 128
+.It Ev OBJD_FOREGROUND
+If set, run in foreground.
+.El
+.Sh FILES
+.Bl -tag -width /var/minow
+.It Pa /var/minow
+Default data directory containing bucket subdirectories
+.It Pa /var/run/objd/ctl.sock
+Control socket for
+.Xr stashctl 8
+.El
+.Sh EXAMPLES
+Start the daemon in foreground:
+.Pp
+.Dl $ objd -f
+.Pp
+Start via rcctl(8):
+.Pp
+.Dl $ rcctl enable objd
+.Dl $ rcctl start objd
+.Sh SEE ALSO
+.Xr stashctl 8 ,
+.Xr minow.conf 5 ,
+.Xr rclone 1 ,
+.Xr libstash 3
+.Sh HISTORY
+The
+.Nm objd
+utility first appeared in 2024 as part of the MinOW project.
+.Sh AUTHORS
+Todd Fries <todd@fries.net>

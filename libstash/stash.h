@@ -1,0 +1,131 @@
+/*
+ * libstash - C core for objd
+ * ISC License
+ */
+
+#ifndef STASH_H
+#define STASH_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Error codes */
+enum stash_err {
+	STASH_OK = 0,
+	STASH_ERR_INVAL = -1,
+	STASH_ERR_IO = -2,
+	STASH_ERR_NOMEM = -3,
+	STASH_ERR_SIGV4 = -4,
+	STASH_ERR_CRC = -5,
+	STASH_ERR_NOTFOUND = -6,
+	STASH_ERR_EXISTS = -7,
+	STASH_ERR_PARTIAL = -8,
+};
+
+/* Object metadata (packed, no Perl SVs) */
+struct stash_meta {
+	uint64_t size;          /* object size in bytes */
+	uint64_t mtime;         /* modification time (unix epoch) */
+	uint32_t crc64;         /* CRC64-NVME of object data */
+	uint32_t xxh3_lo;       /* xxh3 low 32 bits */
+	uint32_t xxh3_hi;       /* xxh3 high 32 bits */
+	uint8_t  etag[32];      /* hex-encoded SHA256 or multipart ETag */
+	uint16_t etag_len;
+	uint8_t  flags;         /* STASH_F_* */
+	uint8_t  reserved[3];
+};
+
+/* Metadata flags */
+#define STASH_F_MULTIPART  0x01
+#define STASH_F_EC         0x02  /* erasure coded (later) */
+
+/* Buffer pool for zero-copy I/O */
+struct stash_bufpool;
+struct stash_buf {
+	void *data;
+	size_t len;
+	size_t cap;
+	struct stash_buf *next;
+};
+
+/* Buffer pool API */
+struct stash_bufpool *stash_bufpool_create(size_t buf_size, size_t count);
+void stash_bufpool_destroy(struct stash_bufpool *pool);
+struct stash_buf *stash_bufpool_get(struct stash_bufpool *pool);
+void stash_bufpool_put(struct stash_bufpool *pool, struct stash_buf *buf);
+
+/* File I/O helpers */
+int stash_pwrite_full(int fd, const void *buf, size_t count, off_t offset);
+int stash_pread_full(int fd, void *buf, size_t count, off_t offset);
+int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count);
+
+/* Initialize/fini global buffer pool */
+int stash_io_init(size_t buf_size, size_t pool_count);
+void stash_io_fini(void);
+
+/* SigV4 verification (uses LibreSSL HMAC-SHA256) */
+int stash_sigv4_verify(const char *access_key, const char *secret_key,
+                       const char *region, const char *service,
+                       const char *datetime, const char *signed_headers,
+                       const char *signature,
+                       const char *canonical_request,
+                       size_t canonical_len);
+
+/* Checksums */
+uint64_t stash_crc64_nvme(const void *data, size_t len, uint64_t crc);
+void stash_xxh3_128(const void *data, size_t len, uint64_t *out_lo, uint64_t *out_hi);
+
+/* Metadata serialization */
+size_t stash_meta_serialize(const struct stash_meta *meta, const char *key, uint8_t *buf, size_t buf_len);
+int stash_meta_deserialize(const uint8_t *buf, size_t len, char **key_out, struct stash_meta *meta);
+
+/* Metadata file I/O */
+int stash_meta_write(int fd, const char *key, const struct stash_meta *meta);
+int stash_meta_read(int fd, char **key_out, struct stash_meta *meta);
+
+/* Object operations (storage process only) */
+int stash_put_fd(const char *bucket, const char *key, int fd,
+                 const struct stash_meta *meta);
+int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
+                       off_t offset, size_t len);
+int stash_head(const char *bucket, const char *key, struct stash_meta *meta);
+int stash_delete(const char *bucket, const char *key);
+int stash_list_prefix(const char *bucket, const char *prefix,
+                      const char *delimiter, size_t max_keys,
+                      const char *continuation_token,
+                      char ***keys, char ***prefixes, size_t *count,
+                      char **next_token);
+
+/* Multipart */
+int stash_multipart_init(const char *bucket, const char *key, char **upload_id);
+int stash_multipart_put_part(const char *bucket, const char *key,
+                             const char *upload_id, int part_number, int fd,
+                             const struct stash_meta *meta);
+int stash_multipart_complete(const char *bucket, const char *key,
+                             const char *upload_id, int part_count,
+                             const int *part_numbers,
+                             const char **part_etags);
+int stash_multipart_abort(const char *bucket, const char *key,
+                          const char *upload_id);
+
+/* Configuration */
+struct stash_config {
+	const char *data_dir;     /* root for bucket directories */
+	size_t buf_size;          /* buffer pool buffer size (e.g., 64KiB) */
+	size_t pool_count;        /* buffer pool count */
+	int fsync_data;           /* fsync after each write */
+};
+
+int stash_init(const struct stash_config *cfg);
+void stash_fini(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* STASH_H */
