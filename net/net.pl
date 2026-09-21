@@ -25,6 +25,7 @@ use POSIX qw(setuid setgid getpwnam);
 use File::Path qw(make_path);
 use Digest::MD5 qw(md5_hex);
 use Time::Local qw(timegm);
+use Cwd qw(getcwd);
 
 $| = 1;
 
@@ -258,14 +259,13 @@ sub handle_storage {
         print STDERR "LIST: cwd='$cwd' euid=$> egid=$) uid=$< gid=$)\n";
         my $abs_path = $bucket_path;
         $abs_path = "/$abs_path" unless $abs_path =~ m{^/};
-        print STDERR "LIST: abs_path='$abs_path'\n";
         print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
         
-        local $! = 0;
-        unless (opendir(my $dh, $bucket_path)) {
-            my $err = $!;
+        my $dh;
+        unless (opendir($dh, $bucket_path)) {
+            my $err = $! || "unknown error";
             my $errnum = $! + 0;
-            print STDERR "LIST: opendir failed: err='$err' errnum=$! (errno: $!)\n";
+            print STDERR "LIST: opendir failed: err='$err' errnum=$errnum (errno: $!)\n";
             print STDERR "LIST: bucket_path='$bucket_path' exists=" . (-d $bucket_path ? 1 : 0) . " readable=" . (-r $bucket_path ? 1 : 0) . " writable=" . (-w $bucket_path ? 1 : 0) . " euid=$> egid=$) uid=$< gid=$)\n";
             print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
             return { status => 500, msg => "Cannot read bucket: $err (errno=$!)" };
