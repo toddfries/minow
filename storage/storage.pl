@@ -84,16 +84,19 @@ while (1) {
     my $body = "";
     
     if ($method eq 'PUT') {
-        # Read body from next imsg
+        # Read body from next imsg (type 4 = BODY)
         my $body_data = "";
         if ($content_length > 0) {
             my $hdr2;
             my $ok = read(STDIN, $hdr2, 4) == 4;
             if ($ok) {
-                my ($len2) = unpack("N", $hdr2);
-                my $body_data_inner2;
-                $ok = read(STDIN, my $body_data_inner2, $len2) == $len2;
-                $body_data = $body_data_inner2 if $ok;
+                my ($type2, $len2) = unpack("N N", $hdr2);
+                # Expect type 4 (BODY)
+                if ($type2 == 4) {
+                    my $body_data_inner;
+                    $ok = read(STDIN, my $body_data_inner, $len2) == $len2;
+                    $body_data = $body_data_inner if $ok;
+                }
             }
         }
         
@@ -227,6 +230,23 @@ sub handle_list {
     }
     closedir($dh);
     
-    my $body = join("\n", @keys);
-    return { status => 200, msg => "OK", body => $body };
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>\n";
+    for my $k (@keys) {
+        my $path = "$data_dir/$bucket/$k";
+        my $size = -s $path;
+        my $mtime = (stat($path))[9];
+        # Format mtime as ISO8601 UTC
+        my @gmt = gmtime($mtime);
+        my $mtime_str = sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ",
+            $gmt[5] + 1900, $gmt[4] + 1, $gmt[3],
+            $gmt[2], $gmt[1], $gmt[0]);
+        $xml .= "  <Contents>\n";
+        $xml .= "    <Key>$k</Key>\n";
+        $xml .= "    <Size>$size</Size>\n";
+        $xml .= "    <LastModified>$mtime_str</LastModified>\n";
+        $xml .= "  </Contents>\n";
+    }
+    $xml .= "</ListBucketResult>\n";
+    
+    return { status => 200, msg => "OK", body => $xml, headers => { 'Content-Type' => 'application/xml' } };
 }

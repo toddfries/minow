@@ -72,11 +72,7 @@ my $server = IO::Socket::INET->new(
 $server->sockopt(TCP_NODELAY, 1);
 print "net: listening on $listen_addr\n";
 
-# Ensure socket cleanup on exit
-END {
-    print STDERR "net: END block, closing server\n";
-    $server->close() if $server;
-}
+
 
 $SIG{TERM} = $SIG{INT} = sub {
     print STDERR "net: shutting down\n";
@@ -86,6 +82,10 @@ $SIG{TERM} = $SIG{INT} = sub {
 
 my $sel = IO::Select->new($server);
 my %clients;
+
+# Add STDIN to select if running under parent
+my $is_standalone = !(-p STDIN);
+$sel->add(\*STDIN) unless $is_standalone;
 
 # Main loop
 while (1) {
@@ -97,6 +97,18 @@ while (1) {
             $sel->add($client);
             $clients{fileno($client)} = { buf => "", sock => $client };
         } else {
+            if ($fh == \*STDIN) {
+                # Message from parent
+                my $msg = recv_imsg(\*STDIN);
+                if (defined $msg) {
+                    # This is a response from storage - forward to client
+                    # We need to match this response to the pending request
+                    # For simplicity, assume we have a pending request tracking
+                    # For now, just log it
+                    print STDERR "net: got response from parent: " . ($msg // "undef") . "\n";
+                }
+                next;
+            }
             my $fn = fileno($fh);
             my $c = $clients{$fn};
             my $data;
@@ -175,9 +187,9 @@ sub handle_request {
         print STDERR "Routing: bucket=$bucket key='$key'\n";
         
         if ($key eq '') {
-            # List operation on bucket
+            # List operation on bucket - forward to storage
             print STDERR "Routing to LIST handler\n";
-            my $result = handle_storage('LIST', $bucket, '', \%headers, '');
+            my $result = forward_to_storage('LIST', $bucket, '', \%headers, '', 0);
             print STDERR "LIST handler returned: status=" . $result->{status} . ", body_len=" . length($result->{body} // "") . "\n";
             send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
             print STDERR "After send_response\n";
@@ -190,8 +202,8 @@ sub handle_request {
             return send_response($c, 403, "Forbidden", "");
         }
         
-        # Handle storage operations
-        my $result = handle_storage($method, $bucket, $key, \%headers, $body);
+        # Forward to storage child via imsg
+        my $result = forward_to_storage($method, $bucket, $key, \%headers, $body, $content_length);
         send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
     } elsif ($path eq "/") {
         # List buckets - not implemented yet
@@ -321,6 +333,49 @@ sub check_auth {
     return 0;
 }
 
+# Forward storage request to parent (which routes to storage child)
+sub forward_to_storage {
+    my ($method, $bucket, $key, $headers, $body, $content_length) = @_;
+    
+    # Check if we're running under parent (has parent pipes on BOTH STDIN and STDOUT)
+    # When running under parent, both STDIN and STDOUT are pipes to parent
+    # When standalone, neither is a pipe
+    my $stdin_is_pipe = -p STDIN;
+    my $stdout_is_pipe = -p STDOUT;
+    print STDERR "forward_to_storage: stdin_pipe=$stdin_is_pipe stdout_pipe=" . ($stdout_is_pipe ? "yes" : "no") . "\n";
+    my $is_standalone = !(-p STDIN && -p STDOUT);
+    
+    if (!$is_standalone) {
+        # Running under parent - use imsg
+        # Send REQUEST message to parent
+        my $payload = join("\0", $method, $bucket, $key, $content_length,
+                           map { "$_=$headers->{$_}" } keys %$headers,
+                           "");
+        print STDERR "forward_to_storage: sending REQUEST method=$method bucket=$bucket key=$key cl=$content_length\n";
+        send_imsg(\*STDOUT, 2, $payload);  # REQUEST type
+        
+        # If there's a body, send BODY message
+        if ($body && length($body) > 0) {
+            print STDERR "forward_to_storage: sending BODY len=" . length($body) . "\n";
+            send_imsg(\*STDOUT, 4, $body);  # BODY type
+        }
+        
+        # Read RESPONSE from parent
+        print STDERR "forward_to_storage: waiting for RESPONSE\n";
+        my $resp = recv_imsg(\*STDIN);
+        unless ($resp) {
+            return { status => 500, msg => "Storage error", body => "" };
+        }
+        
+        my ($status, $msg, @rest) = split /\0/, $resp;
+        return { status => $status, msg => $msg, body => $rest[0] // "", headers => {} };
+    } else {
+        # Standalone mode - call handle_storage directly
+        print STDERR "forward_to_storage: standalone mode, calling handle_storage directly\n";
+        return handle_storage($method, $bucket, $key, $headers, $body);
+    }
+}
+
 sub send_response {
     my ($c, $status, $msg, $body, $headers) = @_;
     $headers //= {};
@@ -356,6 +411,24 @@ sub bad_request {
     $c->{sock}->close();
     $sel->remove($c->{sock});
     delete $clients{fileno($c->{sock})};
+}
+
+# imsg helpers
+sub send_imsg {
+    my ($sock, $type, $data) = @_;
+    my $msg = pack("N N/a*", $type, $data // "");
+    print $sock $msg;
+}
+
+sub recv_imsg {
+    my ($sock) = @_;
+    my $hdr;
+    return unless read($sock, $hdr, 4) == 4;
+    my ($len) = unpack("N", $hdr);
+    return if $len > 16384;
+    my $data;
+    return unless read($sock, $data, $len) == $len;
+    return $data;
 }
 
 # Simple md5 for ETag

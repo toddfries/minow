@@ -97,20 +97,37 @@ sub recv_imsg {
 
 # Message routing: parent routes messages between children
 # Children send to parent, parent routes to destination
+# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
 sub route_message {
     my ($src_name, $type, $data) = @_;
     
-    # Simple routing: net -> acl -> storage -> net
     if ($src_name eq 'net') {
-        # net sends auth requests to acl, storage requests to storage
-        # For now, route all requests to acl first
-        send_imsg($children{acl}{sock_wr}, 2, $data);
+        if ($type == 2) {  # REQUEST
+            # Parse the request to determine if it's auth or storage
+            my ($method, $bucket, $key, $content_length, @rest) = split /\0/, $data;
+            if ($method eq 'PUT' || $method eq 'GET' || $method eq 'HEAD' || 
+                $method eq 'DELETE' || $method eq 'LIST') {
+                # Storage request - route to storage
+                send_imsg($children{storage}{sock_wr}, 2, $data);
+            } else {
+                # Auth request - route to acl
+                send_imsg($children{acl}{sock_wr}, 2, $data);
+            }
+        } elsif ($type == 4) {  # BODY
+            # Body data - route to storage
+            send_imsg($children{storage}{sock_wr}, 4, $data);
+        }
     } elsif ($src_name eq 'acl') {
         # acl responds to net
         send_imsg($children{net}{sock_wr}, 3, $data);
     } elsif ($src_name eq 'storage') {
-        # storage responds to net
-        send_imsg($children{net}{sock_wr}, 3, $data);
+        if ($type == 3) {  # RESPONSE
+            # Storage response - route back to net
+            send_imsg($children{net}{sock_wr}, 3, $data);
+        } elsif ($type == 4) {
+            # Body data from storage (if any)
+            send_imsg($children{net}{sock_wr}, 4, $data);
+        }
     }
 }
 
@@ -176,7 +193,19 @@ print "Listen: $LISTEN_ADDR\n";
 print "User: $USER\n";
 print "Data dir: $DATA_DIR\n";
 
-# Daemonize
+# Create socket pairs for each child (4 handles each)
+my ($net_pr, $net_cw, $net_cr, $net_pw) = create_socketpair();
+my ($acl_pr, $acl_cw, $acl_cr, $acl_pw) = create_socketpair();
+my ($sto_pr, $sto_cw, $sto_cr, $sto_pw) = create_socketpair();
+my ($log_pr, $log_cw, $log_cr, $log_pw) = create_socketpair();
+
+# Launch children BEFORE daemonizing (so they inherit pipes)
+launch_child("net", "net/net.pl", $net_pr, $net_cw, $net_cr, $net_pw);
+launch_child("acl", "acl/acl.pl", $acl_pr, $acl_cw, $acl_cr, $acl_pw);
+launch_child("storage", "storage/storage.pl", $sto_pr, $sto_cw, $sto_cr, $sto_pw);
+launch_child("log", "log/log.pl", $log_pr, $log_cw, $log_cr, $log_pw);
+
+# Daemonize AFTER launching children
 if (!($ENV{OBJD_FOREGROUND} // 0)) {
     fork && exit;
     setsid();
@@ -186,18 +215,6 @@ if (!($ENV{OBJD_FOREGROUND} // 0)) {
     open STDOUT, ">", "/dev/null";
     open STDERR, ">", "/dev/null";
 }
-
-# Create socket pairs for each child (4 handles each)
-my ($net_pr, $net_cw, $net_cr, $net_pw) = create_socketpair();
-my ($acl_pr, $acl_cw, $acl_cr, $acl_pw) = create_socketpair();
-my ($sto_pr, $sto_cw, $sto_cr, $sto_pw) = create_socketpair();
-my ($log_pr, $log_cw, $log_cr, $log_pw) = create_socketpair();
-
-# Launch children
-launch_child("net", "net/net.pl", $net_pr, $net_cw, $net_cr, $net_pw);
-launch_child("acl", "acl/acl.pl", $acl_pr, $acl_cw, $acl_cr, $acl_pw);
-launch_child("storage", "storage/storage.pl", $sto_pr, $sto_cw, $sto_cr, $sto_pw);
-launch_child("log", "log/log.pl", $log_pr, $log_cw, $log_cr, $log_pw);
 
 # Drop privileges
 drop_privs($USER);
@@ -225,7 +242,13 @@ while (1) {
             if (vec($rin, fileno($sock), 1)) {
                 my $msg = recv_imsg($sock);
                 if (defined $msg) {
-                    route_message($name, 2, $msg);
+                    # The message is already a complete imsg (type + payload)
+                    # We need to extract the type from the message
+                    # The message format is: 4-byte type + payload
+                    my $type = unpack("N", substr($msg, 0, 4));
+                    my $payload = substr($msg, 4);
+                    print STDERR "objd: got message type=$type from $name\n";
+                    route_message($name, $type, $payload);
                 }
             }
         }
