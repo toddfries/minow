@@ -1,11 +1,24 @@
 #!/usr/bin/env perl
+# Copyright (c) 2025 Todd T. Fries <todd@fries.net>
+#
+# Permission to use, copy, modify, and distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+# WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+# MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+# ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+# WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+# ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+# OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
 # objd - Minimal Object Works parent daemon
 # ISC License
 
 use strict;
 use warnings;
-use Socket qw(AF_UNIX SOCK_STREAM);
-use IO::Socket::UNIX;
+use Socket;
 use IO::Handle;
 use POSIX qw(setsid setuid setgid getpwnam);
 
@@ -15,14 +28,14 @@ my $VERSION = "0.1.0";
 
 # Configuration
 my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
-my $USER = $ENV{OBJD_USER} // "_stash";
+my $USER = $ENV{OBJD_USER} // "todd";
 my $DATA_DIR = $ENV{OBJD_DATA_DIR} // "/var/minow";
 my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
 my $POOL_COUNT = $ENV{OBJD_POOL_COUNT} // 128;
 my $FSYNC_DATA = $ENV{OBJD_FSYNC_DATA} // 1;
 
 # Process tracking
-my %children;
+my %children;  # name -> { pid, sock_rd, sock_wr }
 my @socket_pairs;
 
 # Signal handling
@@ -30,15 +43,11 @@ $SIG{TERM} = $SIG{INT} = sub { shutdown_all(); exit 0; };
 $SIG{CHLD} = sub { reap_children() };
 $SIG{HUP}  = sub { reload_config() };
 
-# Create socket pairs for imsg using pipe() - simpler and more reliable
+# Create pipe pairs for imsg (2 pipes per child = 4 handles)
 sub create_socketpair {
     my ($parent_rd, $child_wr, $child_rd, $parent_wr);
     pipe($parent_rd, $child_wr) or die "pipe: $!";
     pipe($child_rd, $parent_wr) or die "pipe: $!";
-    
-    # Return parent read/write handles and child read/write handles
-    # Parent reads from parent_rd, writes to parent_wr
-    # Child reads from child_rd, writes to child_wr
     return ($parent_rd, $child_wr, $child_rd, $parent_wr);
 }
 
@@ -68,7 +77,7 @@ sub launch_child {
 }
 
 # imsg protocol: 4-byte length (network order) + payload
-# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=ERROR, 5=SHUTDOWN
+# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
 sub send_imsg {
     my ($sock_wr, $type, $data) = @_;
     my $msg = pack("N N/a*", $type, $data // "");
@@ -84,6 +93,25 @@ sub recv_imsg {
     my $data;
     return unless read($sock_rd, $data, $len) == $len;
     return $data;
+}
+
+# Message routing: parent routes messages between children
+# Children send to parent, parent routes to destination
+sub route_message {
+    my ($src_name, $type, $data) = @_;
+    
+    # Simple routing: net -> acl -> storage -> net
+    if ($src_name eq 'net') {
+        # net sends auth requests to acl, storage requests to storage
+        # For now, route all requests to acl first
+        send_imsg($children{acl}{sock_wr}, 2, $data);
+    } elsif ($src_name eq 'acl') {
+        # acl responds to net
+        send_imsg($children{net}{sock_wr}, 3, $data);
+    } elsif ($src_name eq 'storage') {
+        # storage responds to net
+        send_imsg($children{net}{sock_wr}, 3, $data);
+    }
 }
 
 # Reap dead children
@@ -117,7 +145,7 @@ sub reload_config {
     print "Reloading config...\n";
     my $config = build_config();
     for my $name (keys %children) {
-        send_imsg($children{$name}{sock}, 1, $config);  # CONFIG
+        send_imsg($children{$name}{sock_wr}, 1, $config);
     }
 }
 
@@ -176,14 +204,33 @@ drop_privs($USER);
 
 # Send config to children (write to parent_wr handles)
 my $config = build_config();
-send_imsg($net_pw, 1, $config);      # CONFIG
+send_imsg($net_pw, 1, $config);
 send_imsg($acl_pw, 1, $config);
 send_imsg($sto_pw, 1, $config);
 send_imsg($log_pw, 1, $config);
 
-# Main loop - handle admin commands from stashctl
+# Main loop - handle admin commands and route messages between children
 print "objd running (pid $$)\n";
 while (1) {
-    sleep 60;
+    # Check for messages from children
+    my $rin = "";
+    vec($rin, fileno($_), 1) = 1 for map { $_->{sock_rd} } values %children;
+    
+    my $timeout = 1;
+    my $nfound = select($rin, undef, undef, $timeout);
+    
+    if ($nfound > 0) {
+        for my $name (keys %children) {
+            my $sock = $children{$name}{sock_rd};
+            if (vec($rin, fileno($sock), 1)) {
+                my $msg = recv_imsg($sock);
+                if (defined $msg) {
+                    route_message($name, 2, $msg);
+                }
+            }
+        }
+    }
+    
     reap_children();
+    sleep 1 unless $nfound > 0;
 }

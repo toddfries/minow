@@ -1,0 +1,20 @@
+# regress - Regression tests for objd
+# ISC License
+
+.include <bsd.own.mk>
+
+REGRESS_SCRIPTS=00-build.sh 01-unit-libstash.sh 02-imsg-smoke.sh 03-rclone-basic.sh
+
+all:
+	@true
+
+clean:
+	rm -f *.core *.core.*
+
+regress:
+	@for script in ${REGRESS_SCRIPTS}; do \
+		echo "=== Running $$script ==="; \
+		cd ${.CURDIR} && sh $$script || exit 1; \
+	done
+
+.PHONY: regress

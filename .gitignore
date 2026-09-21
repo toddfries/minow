@@ -1,0 +1,40 @@
+# Object files and build artifacts
+*.o
+*.obj
+*.d
+*.core
+*.core.*
+
+# Build directories
+obj/
+*/obj/
+
+# Built binaries (not in source tree)
+objd
+stashctl
+net/net
+acl/acl
+storage/storage
+log/log
+stashctl-dir/stashctl
+
+# libstash build artifacts
+libstash/*.o
+libstash/libstash.a
+libstash/libstash_p.a
+libstash/libstash_g.a
+libstash/*.d
+libstash/obj/
+
+# Test data
+/tmp/minow_test/
+/tmp/testdata/
+/tmp/hello.out
+/tmp/rclone.conf
+
+# AI/helper scripts
+ai.sh
+
+# Backup files
+*.bak
+*~
