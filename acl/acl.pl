@@ -22,13 +22,16 @@ use POSIX qw(setuid setgid getpwnam);
 
 $| = 1;
 
-# Read config from parent via stdin (imsg format: 4-byte len + payload)
+# Read config from parent via stdin (imsg format: len:4, type:1, payload)
 my $config = "";
 {
     my $hdr;
     read(STDIN, $hdr, 4) == 4 or die "no config header";
     my ($len) = unpack("N", $hdr);
-    read(STDIN, $config, $len) == $len or die "no config payload";
+    my $data;
+    read(STDIN, $data, $len) == $len or die "no config payload";
+    # Format: len:4, type:1, payload...
+    $config = substr($data, 1);
 }
 my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
 
@@ -54,8 +57,12 @@ while (1) {
     my $data;
     last unless read(STDIN, $data, $len) == $len;
     
+    # Format: len:4, type:1, payload...
+    my $type = ord(substr($data, 0, 1));
+    my $payload = substr($data, 1);
+    
     # Parse request
-    my @parts = split /\0/, $data;
+    my @parts = split /\0/, $payload;
     my $method = shift @parts;
     my $bucket = shift @parts;
     my $key = shift @parts;
@@ -89,6 +96,7 @@ while (1) {
     my $resp = $allowed ? "1" : "0";
     $resp .= "\0$msg" if $msg;
     
-    my $out = pack("N N/a*", 3, $resp);
+    my $payload = pack("C a*", 3, $resp);
+    my $out = pack("N a*", length($payload), $payload);
     print STDOUT $out;
 }

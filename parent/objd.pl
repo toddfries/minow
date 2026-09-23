@@ -76,11 +76,12 @@ sub launch_child {
     return $pid;
 }
 
-# imsg protocol: 4-byte length (network order) + payload
+# imsg protocol: 4-byte length (network order) + 1-byte type + payload
 # Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
 sub send_imsg {
     my ($sock_wr, $type, $data) = @_;
-    my $msg = pack("N N/a*", $type, $data // "");
+    my $payload = pack("C N/a*", $type, $data // "");
+    my $msg = pack("N a*", length($payload), $payload);
     print $sock_wr $msg;
 }
 
@@ -92,7 +93,11 @@ sub recv_imsg {
     return if $len > 16384;
     my $data;
     return unless read($sock_rd, $data, $len) == $len;
-    return $data;
+    # Format: len:4, type:1, payload...
+    # Return (type, payload) for route_message
+    my $type = ord(substr($data, 0, 1));
+    my $payload = substr($data, 1);
+    return ($type, $payload);
 }
 
 # Message routing: parent routes messages between children
@@ -200,6 +205,7 @@ my ($sto_pr, $sto_cw, $sto_cr, $sto_pw) = create_socketpair();
 my ($log_pr, $log_cw, $log_cr, $log_pw) = create_socketpair();
 
 # Launch children BEFORE daemonizing (so they inherit pipes)
+$ENV{OBJD_CHILD} = 1;
 launch_child("net", "net/net.pl", $net_pr, $net_cw, $net_cr, $net_pw);
 launch_child("acl", "acl/acl.pl", $acl_pr, $acl_cw, $acl_cr, $acl_pw);
 launch_child("storage", "storage/storage.pl", $sto_pr, $sto_cw, $sto_cr, $sto_pw);
@@ -240,13 +246,8 @@ while (1) {
         for my $name (keys %children) {
             my $sock = $children{$name}{sock_rd};
             if (vec($rin, fileno($sock), 1)) {
-                my $msg = recv_imsg($sock);
-                if (defined $msg) {
-                    # The message is already a complete imsg (type + payload)
-                    # We need to extract the type from the message
-                    # The message format is: 4-byte type + payload
-                    my $type = unpack("N", substr($msg, 0, 4));
-                    my $payload = substr($msg, 4);
+                my ($type, $payload) = recv_imsg($sock);
+                if (defined $type) {
                     print STDERR "objd: got message type=$type from $name\n";
                     route_message($name, $type, $payload);
                 }

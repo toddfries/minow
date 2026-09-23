@@ -82,10 +82,16 @@ $SIG{TERM} = $SIG{INT} = sub {
 
 my $sel = IO::Select->new($server);
 my %clients;
+my %pending_requests;  # Track pending requests by client fd
+my $request_counter = 0;
 
 # Add STDIN to select if running under parent
 my $is_standalone = !(-p STDIN);
 $sel->add(\*STDIN) unless $is_standalone;
+
+# Request tracking for async responses
+my %pending_requests;  # fd -> { client, method, bucket, key }
+my $request_counter = 0;
 
 # Main loop
 while (1) {
@@ -98,14 +104,20 @@ while (1) {
             $clients{fileno($client)} = { buf => "", sock => $client };
         } else {
             if ($fh == \*STDIN) {
-                # Message from parent
+                # Message from parent (storage response)
                 my $msg = recv_imsg(\*STDIN);
                 if (defined $msg) {
-                    # This is a response from storage - forward to client
-                    # We need to match this response to the pending request
-                    # For simplicity, assume we have a pending request tracking
-                    # For now, just log it
-                    print STDERR "net: got response from parent: " . ($msg // "undef") . "\n";
+                    # This is a response from storage - forward to correct client
+                    my ($status, $msg, @rest) = split /\0/, $msg;
+                    my $body = $rest[0] // "";
+                    # Find the client that made this request
+                    # For now, use the first pending request (we need proper request tracking)
+                    for my $fn (keys %pending_requests) {
+                        my $c = $pending_requests{$fn};
+                        delete $pending_requests{$fn};
+                        send_response($c, $status // 200, $msg // "OK", $body // "", $rest[0] // "");
+                        last;
+                    }
                 }
                 next;
             }
@@ -204,7 +216,20 @@ sub handle_request {
         
         # Forward to storage child via imsg
         my $result = forward_to_storage($method, $bucket, $key, \%headers, $body, $content_length);
-        send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
+        
+        # Track pending request for async response handling
+        if (!$is_standalone) {
+            if ($result->{status} == 0 && $result->{msg} eq "pending") {
+                # Request was sent to parent, mark as pending
+                $pending_requests{fileno($c->{sock})} = $c;
+                return;  # Don't send response yet - will be sent when storage responds
+            } else {
+                # Got immediate response (shouldn't happen in async mode)
+                send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
+            }
+        } else {
+            send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
+        }
     } elsif ($path eq "/") {
         # List buckets - not implemented yet
         send_response($c, 501, "Not Implemented", "");
@@ -271,6 +296,7 @@ sub handle_storage {
         print STDERR "LIST: cwd='$cwd' euid=$> egid=$) uid=$< gid=$)\n";
         my $abs_path = $bucket_path;
         $abs_path = "/$abs_path" unless $abs_path =~ m{^/};
+        print STDERR "LIST: abs_path='$abs_path'\n";
         print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
         
         my $dh;
@@ -337,16 +363,11 @@ sub check_auth {
 sub forward_to_storage {
     my ($method, $bucket, $key, $headers, $body, $content_length) = @_;
     
-    # Check if we're running under parent (has parent pipes on BOTH STDIN and STDOUT)
-    # When running under parent, both STDIN and STDOUT are pipes to parent
-    # When standalone, neither is a pipe
-    my $stdin_is_pipe = -p STDIN;
-    my $stdout_is_pipe = -p STDOUT;
-    print STDERR "forward_to_storage: stdin_pipe=$stdin_is_pipe stdout_pipe=" . ($stdout_is_pipe ? "yes" : "no") . "\n";
-    my $is_standalone = !(-p STDIN && -p STDOUT);
+    # Check if we're running under parent via environment variable
+    my $is_standalone = !$ENV{OBJD_CHILD};
     
     if (!$is_standalone) {
-        # Running under parent - use imsg
+        # Running under parent - use imsg (async)
         # Send REQUEST message to parent
         my $payload = join("\0", $method, $bucket, $key, $content_length,
                            map { "$_=$headers->{$_}" } keys %$headers,
@@ -360,15 +381,9 @@ sub forward_to_storage {
             send_imsg(\*STDOUT, 4, $body);  # BODY type
         }
         
-        # Read RESPONSE from parent
-        print STDERR "forward_to_storage: waiting for RESPONSE\n";
-        my $resp = recv_imsg(\*STDIN);
-        unless ($resp) {
-            return { status => 500, msg => "Storage error", body => "" };
-        }
-        
-        my ($status, $msg, @rest) = split /\0/, $resp;
-        return { status => $status, msg => $msg, body => $rest[0] // "", headers => {} };
+        # Return a placeholder - response will be handled asynchronously via main loop
+        # The caller should NOT wait for response here
+        return { status => 0, msg => "pending", body => "", headers => {} };
     } else {
         # Standalone mode - call handle_storage directly
         print STDERR "forward_to_storage: standalone mode, calling handle_storage directly\n";
@@ -413,10 +428,12 @@ sub bad_request {
     delete $clients{fileno($c->{sock})};
 }
 
-# imsg helpers
+# imsg helpers (length-prefixed with type byte)
+# Format: [len:4][type:1][payload...]
 sub send_imsg {
     my ($sock, $type, $data) = @_;
-    my $msg = pack("N N/a*", $type, $data // "");
+    my $payload = pack("C a*", $type, $data // "");
+    my $msg = pack("N a*", length($payload), $payload);
     print $sock $msg;
 }
 
@@ -428,7 +445,9 @@ sub recv_imsg {
     return if $len > 16384;
     my $data;
     return unless read($sock, $data, $len) == $len;
-    return $data;
+    my $type = ord(substr($data, 0, 1));
+    my $payload = substr($data, 1);
+    return pack("N a*", $type, $payload);
 }
 
 # Simple md5 for ETag
