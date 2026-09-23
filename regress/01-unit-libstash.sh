@@ -20,8 +20,9 @@ set -e
 
 echo "=== Testing libstash unit functions ==="
 
-# Build test binary in the repo directory so it finds libstash.a
-cd /home/todd/git/sw/minow
+# Build test binary in this tree so a worktree does not test another checkout.
+cd "$(dirname "$0")/.."
+trap 'rm -f test_libstash test_libstash.c' EXIT
 
 cat > test_libstash.c << 'TESTEOF'
 #include "stash.h"
@@ -31,6 +32,7 @@ cat > test_libstash.c << 'TESTEOF'
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <openssl/sha.h>
 
 void test_crc64() {
     const char *empty = "";
@@ -93,10 +95,120 @@ void test_meta_serialize() {
     printf("Meta serialize test passed\n");
 }
 
+/* AWS docs GET Object example, 20130524T000000Z, us-east-1, s3.
+ * Signature f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41
+ * is HMAC-SHA256 over the ASCII string-to-sign, keyed by the YYYYMMDD date.
+ */
+void test_sigv4(void) {
+    static const char aws_canon[] =
+        "GET\n"
+        "/test.txt\n"
+        "\n"
+        "host:examplebucket.s3.amazonaws.com\n"
+        "range:bytes=0-9\n"
+        "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+        "x-amz-date:20130524T000000Z\n"
+        "\n"
+        "host;range;x-amz-content-sha256;x-amz-date\n"
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    static const char aws_blob[] =
+        "Host" "\0" "examplebucket.s3.amazonaws.com" "\0"
+        "Range" "\0" "bytes=0-9 " "\0"
+        "x-amz-content-sha256" "\0"
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" "\0"
+        "x-amz-date" "\0" "20130524T000000Z" "\0";
+    static const char good_sig[] =
+        "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+    /* HMAC over SHA256(string-to-sign) instead of the string itself. */
+    static const char hashed_sts_sig[] =
+        "b1865443c46b490ec28586c89621a3b351351cd12fd69ea6f60497cf2fdff0ce";
+    const char *secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    char built[2048];
+    size_t n = 0;
+    int rc;
+
+    rc = stash_sigv4_verify("AKIAIOSFODNN7EXAMPLE", secret, "us-east-1", "s3",
+        "20130524T000000Z",
+        "host;range;x-amz-content-sha256;x-amz-date",
+        good_sig, aws_canon, strlen(aws_canon));
+    assert(rc == STASH_OK);
+
+    rc = stash_sigv4_verify("AKIAIOSFODNN7EXAMPLE", secret, "us-east-1", "s3",
+        "20130524T000000Z",
+        "host;range;x-amz-content-sha256;x-amz-date",
+        hashed_sts_sig, aws_canon, strlen(aws_canon));
+    assert(rc == STASH_ERR_SIGV4);
+
+    rc = stash_sigv4_canonical("GET", "/test.txt", "",
+        aws_blob, sizeof(aws_blob) - 1,
+        "host;range;x-amz-content-sha256;x-amz-date",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        built, sizeof(built), &n);
+    if (rc != 0 || n != strlen(aws_canon) || memcmp(built, aws_canon, n) != 0) {
+        fprintf(stderr, "canonical rc=%d n=%zu\n[%s]\n", rc, n, built);
+        assert(0);
+    }
+    rc = stash_sigv4_verify("AKIAIOSFODNN7EXAMPLE", secret, "us-east-1", "s3",
+        "20130524T000000Z",
+        "host;range;x-amz-content-sha256;x-amz-date",
+        good_sig, built, n);
+    assert(rc == STASH_OK);
+
+    rc = stash_sigv4_canonical("GET", "/test.txt", "",
+        aws_blob, sizeof(aws_blob) - 1,
+        "x-amz-date;host", NULL, built, sizeof(built), &n);
+    assert(rc != STASH_OK);
+
+    {
+        static const char qblob[] = "host" "\0" "example.com" "\0";
+        static const char expect[] =
+            "GET\n"
+            "/a%2Bb\n"
+            "q=b%2Bc\n"
+            "host:example.com\n"
+            "\n"
+            "host\n"
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        rc = stash_sigv4_canonical("GET", "/a+b", "q=b+c",
+            qblob, sizeof(qblob) - 1, "host", NULL,
+            built, sizeof(built), &n);
+        if (rc != 0 || n != strlen(expect) || memcmp(built, expect, n) != 0) {
+            fprintf(stderr, "query canonical rc=%d n=%zu\n[%s]\n", rc, n, built);
+            assert(0);
+        }
+    }
+
+    assert(stash_sigv4_check_payload_hash("UNSIGNED-PAYLOAD", 0) == STASH_ERR_SIGV4);
+    assert(stash_sigv4_check_payload_hash(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        0) == STASH_OK);
+    assert(stash_sigv4_check_payload_hash(
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        0) == STASH_ERR_SIGV4);
+    assert(stash_sigv4_check_payload_hash(
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        11) == STASH_OK);
+
+    {
+        uint8_t dig[32];
+        SHA256((const unsigned char *)"hello world", 11, dig);
+        assert(stash_sigv4_payload_digest_match(
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+            dig, 32) == STASH_OK);
+        dig[0] ^= 1;
+        assert(stash_sigv4_payload_digest_match(
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+            dig, 32) == STASH_ERR_SIGV4);
+    }
+
+    printf("SigV4 vector test passed\n");
+}
+
 int main() {
     test_crc64();
     test_xxh3();
     test_meta_serialize();
+    test_sigv4();
     printf("All unit tests passed\n");
     return 0;
 }

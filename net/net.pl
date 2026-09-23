@@ -13,7 +13,8 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-# net.pl - HTTP/S3 handling for objd (standalone, handles auth+storage)
+# net.pl - HTTP/S3 handling for objd
+# Signature yes/no is acl. This process only queues that decision.
 # ISC License
 
 use strict;
@@ -59,11 +60,6 @@ my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-# Credentials
-my %credentials = (
-    'minow' => 'change-me',
-);
-
 # Setup listening socket
 my $listen_addr = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
 my ($host, $port) = split /:/, $listen_addr;
@@ -90,7 +86,10 @@ $SIG{TERM} = $SIG{INT} = sub {
 
 my $sel = IO::Select->new($server);
 my %clients;
-# FIFO: storage handles one request at a time and replies in order.
+# Two FIFOs. Auth replies are tagged with a leading "A" and must not
+# complete a storage wait. The HTTP read callback only queues; this
+# loop matches the reply so it stays the only reader of the parent pipe.
+my @pending_auth;
 my @pending_clients;
 my $under_parent = $ENV{OBJD_CHILD} ? 1 : 0;
 $sel->add(\*STDIN) if $under_parent;
@@ -106,10 +105,26 @@ while (1) {
             $clients{fileno($client)} = { buf => "", sock => $client };
         } else {
             if (fileno($fh) == fileno(STDIN)) {
-                # RESPONSE from storage, via the parent.
-                # payload: status \0 msg \0 header-lines \0 body
+                # RESPONSE from the parent. Auth payloads start with "A".
+                # Storage payloads stay "status \0 msg \0 header-lines \0 body".
                 my ($type, $payload) = recv_imsg(\*STDIN);
-                if (defined $type && $type == 3) {
+                if (defined $type && $type == 3 && defined $payload
+                    && length($payload) >= 1 && substr($payload, 0, 1) eq "A") {
+                    my $pend = shift @pending_auth;
+                    my (undef, $ok) = split /\0/, $payload, 3;
+                    if ($pend) {
+                        if (($ok // "") eq "1") {
+                            my $op = ($pend->{key} eq "") ? "LIST" : $pend->{method};
+                            my $result = forward_to_storage(
+                                $op, $pend->{bucket}, $pend->{key},
+                                $pend->{headers}, $pend->{body},
+                                $pend->{key} eq "" ? 0 : $pend->{content_length});
+                            complete_or_queue($pend->{client}, $result);
+                        } else {
+                            send_response($pend->{client}, 403, "Forbidden", "");
+                        }
+                    }
+                } elsif (defined $type && $type == 3) {
                     my $c = shift @pending_clients;
                     if ($c) {
                         my ($status, $msg, $htext, $body) = split /\0/, $payload, 4;
@@ -205,23 +220,22 @@ sub handle_request {
         }
     }
     
-    # Route S3 requests
-    print STDERR "Routing: method=$method path=$path\n";
-    if ($path =~ m{^/([^/]+)/(.*)$}) {
+    # Route S3 requests. Query is not part of the object key.
+    my ($sign_path, $query) = ($path, "");
+    if ($path =~ /\?/) {
+        ($sign_path, $query) = split /\?/, $path, 2;
+    }
+    print STDERR "Routing: method=$method path=$sign_path\n";
+    if ($sign_path =~ m{^/([^/]+)/(.*)$}) {
         my ($bucket, $key) = ($1, $2);
         $key =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;  # URL decode
         
         print STDERR "Routing: bucket=$bucket key='$key'\n";
 
-        my $allowed = check_auth(\%headers, $method, $bucket, $key, $body);
-        unless ($allowed) {
-            return send_response($c, 403, "Forbidden", "");
-        }
-
-        my $op = ($key eq '') ? 'LIST' : $method;
-        my $result = forward_to_storage($op, $bucket, $key, \%headers, $body,
-                                        $key eq '' ? 0 : $content_length);
-        complete_or_queue($c, $result);
+        # Do not wait for acl here. The select loop is the pipe reader.
+        queue_auth($c, $method, $sign_path, $query, $bucket, $key,
+                   \%headers, $body, $content_length);
+        return;
     } elsif ($path eq "/") {
         # List buckets - not implemented yet
         send_response($c, 501, "Not Implemented", "");
@@ -230,16 +244,38 @@ sub handle_request {
     }
 }
 
-sub check_auth {
-    my ($headers) = @_;
-    
-    if (my $auth = $headers->{'authorization'}) {
-        if ($auth =~ /^AWS4-HMAC-SHA256\s+Credential=([^\/]+)\//) {
-            my $access_key = $1;
-            return exists $credentials{$access_key} ? 1 : 0;
+# Control imsg only. Object bytes stay out of this frame; they are
+# forwarded later, unchanged, if acl says yes.
+sub queue_auth {
+    my ($c, $method, $sign_path, $query, $bucket, $key, $headers, $body,
+        $content_length) = @_;
+    my $body_len = defined $body ? length($body) : 0;
+    if (($sign_path // "") =~ /\0/ || ($query // "") =~ /\0/ ||
+        ($method // "") =~ /\0/) {
+        return fail_close($c, 400, "Bad Request");
+    }
+    for my $hk (keys %$headers) {
+        if ($hk =~ /\0/ || ($headers->{$hk} // "") =~ /\0/) {
+            return fail_close($c, 400, "Bad Request");
         }
     }
-    return 0;
+    my $payload = join("\0",
+        "AUTH", $method, $sign_path // "", $query // "",
+        $bucket // "", $key // "", $body_len,
+        map { $_ . "=" . ($headers->{$_} // "") } sort keys %$headers);
+    if (length($payload) > 16382) {
+        return fail_close($c, 400, "Bad Request");
+    }
+    send_imsg(\*STDOUT, 2, $payload);
+    push @pending_auth, {
+        client => $c,
+        method => $method,
+        bucket => $bucket,
+        key => $key,
+        headers => $headers,
+        body => $body,
+        content_length => $content_length,
+    };
 }
 
 # Forward storage request to parent (which routes to storage child)

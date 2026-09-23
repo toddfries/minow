@@ -84,13 +84,40 @@ int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count);
 int stash_io_init(size_t buf_size, size_t pool_count);
 void stash_io_fini(void);
 
-/* SigV4 verification (uses LibreSSL HMAC-SHA256) */
+/* SigV4 (LibreSSL HMAC-SHA256).
+ * datetime is X-Amz-Date, YYYYMMDDTHHMMSSZ. The signing key and the
+ * credential scope use that YYYYMMDD prefix, not the full timestamp.
+ * HMAC is over the ASCII string-to-sign, not a hash of it.
+ * access_key is unused: the caller has already chosen secret_key.
+ */
 int stash_sigv4_verify(const char *access_key, const char *secret_key,
                        const char *region, const char *service,
                        const char *datetime, const char *signed_headers,
                        const char *signature,
                        const char *canonical_request,
                        size_t canonical_len);
+
+/* Canonical request from the pieces acl already has.
+ * header_blob is name\0value\0 pairs (length-bounded, not a C string).
+ * payload_hash NULL or "" is SHA256(""); UNSIGNED-PAYLOAD is rejected.
+ * Signed header names must be lowercase and strictly sorted.
+ */
+int stash_sigv4_canonical(const char *method, const char *path,
+                          const char *query, const char *header_blob,
+                          size_t header_blob_len, const char *signed_headers,
+                          const char *payload_hash, char *out, size_t out_cap,
+                          size_t *out_len);
+
+/* Header-only. body_len 0 must be the empty-payload hash.
+ * A positive body_len is not compared to object bytes.
+ */
+int stash_sigv4_check_payload_hash(const char *payload_hash, size_t body_len);
+
+/* Disk-path hook: compare a 32-byte digest hashed while reading to the
+ * signed x-amz-content-sha256. Not called on the HTTP path.
+ */
+int stash_sigv4_payload_digest_match(const char *payload_hash,
+                                     const uint8_t *digest, size_t digest_len);
 
 /* One buffer, then the final XOR. Do not chain this; the return value
  * is finished. A running CRC uses crc64_nvme_update and XORs once. */
