@@ -61,7 +61,7 @@ uint64_t XXH3_64bits(const void *input, size_t len);
 
 /* XXH3 128-bit streaming */
 typedef struct {
-    uint64_t acc[8];
+    uint64_t acc[16]; /* accumulate writes lo/hi pairs, 8 of them */
     uint8_t buffer[256];
     uint8_t *ptr;
     size_t buffered;

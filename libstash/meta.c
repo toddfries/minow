@@ -43,168 +43,199 @@
  * [Key: variable]
  */
 
-#define STASH_MAGIC 0x48535453  /* "STSH" in little-endian */
+#define STASH_MAGIC 0x48535453  /* "STSH" little-endian */
 #define STASH_VERSION 1
+/* magic..etag_len, before the etag bytes */
+#define STASH_META_FIXED 50
 
-static uint32_t le32(uint32_t v) { return v; }
-static uint64_t le64(uint64_t v) { return v; }
-static uint16_t le16(uint16_t v) { return v; }
+static void put_u16(uint8_t **p, uint16_t v) {
+    (*p)[0] = (uint8_t)v;
+    (*p)[1] = (uint8_t)(v >> 8);
+    *p += 2;
+}
+
+static void put_u32(uint8_t **p, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        (*p)[i] = (uint8_t)(v & 0xff);
+        v >>= 8;
+    }
+    *p += 4;
+}
+
+static void put_u64(uint8_t **p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        (*p)[i] = (uint8_t)(v & 0xff);
+        v >>= 8;
+    }
+    *p += 8;
+}
+
+static int get_u16(const uint8_t **p, const uint8_t *end, uint16_t *out) {
+    if (*p + 2 > end) return -1;
+    *out = (uint16_t)(*p)[0] | ((uint16_t)(*p)[1] << 8);
+    *p += 2;
+    return 0;
+}
+
+static int get_u32(const uint8_t **p, const uint8_t *end, uint32_t *out) {
+    if (*p + 4 > end) return -1;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++)
+        v |= (uint32_t)(*p)[i] << (8 * i);
+    *out = v;
+    *p += 4;
+    return 0;
+}
+
+static int get_u64(const uint8_t **p, const uint8_t *end, uint64_t *out) {
+    if (*p + 8 > end) return -1;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++)
+        v |= (uint64_t)(*p)[i] << (8 * i);
+    *out = v;
+    *p += 8;
+    return 0;
+}
+
+static size_t meta_need(const struct stash_meta *meta, const char *key) {
+    size_t key_len = key ? strlen(key) : 0;
+    if (!meta || meta->etag_len > sizeof(meta->etag) || key_len > 65535)
+        return 0;
+    return STASH_META_FIXED + meta->etag_len + 2 + key_len;
+}
 
 /* Write metadata to file descriptor */
 int stash_meta_write(int fd, const char *key, const struct stash_meta *meta) {
-    uint8_t hdr[64];
-    uint8_t *p = hdr;
-    
-    /* Magic + version + flags + reserved */
-    *(uint32_t *)p = le32(STASH_MAGIC); p += 4;
-    *p++ = STASH_VERSION;
-    *p++ = meta->flags;
-    p += 2;  /* reserved */
-    
-    /* Fixed fields */
-    *(uint64_t *)p = le64(meta->size); p += 8;
-    *(uint64_t *)p = le64(meta->mtime); p += 8;
-    *(uint64_t *)p = le64(meta->crc64); p += 8;
-    *(uint64_t *)p = le64(meta->xxh3_lo); p += 8;
-    *(uint64_t *)p = le64(meta->xxh3_hi); p += 8;
-    
-    /* ETag */
-    *(uint16_t *)p = le16(meta->etag_len); p += 2;
-    if (meta->etag_len > 0 && meta->etag_len <= 32) {
-        memcpy(p, meta->etag, meta->etag_len);
-        p += meta->etag_len;
+    size_t need = meta_need(meta, key);
+    if (need == 0) return -1;
+    uint8_t *buf = malloc(need);
+    if (!buf) return -1;
+    size_t n = stash_meta_serialize(meta, key, buf, need);
+    if (n != need) {
+        free(buf);
+        return -1;
     }
-    
-    /* Key */
-    uint16_t key_len = key ? strlen(key) : 0;
-    *(uint16_t *)p = le16(key_len); p += 2;
-    if (key_len > 0) {
-        memcpy(p, key, key_len);
-        p += key_len;
+    int rc = stash_pwrite_full(fd, buf, n, 0);
+    free(buf);
+    return rc;
+}
+
+static int parse_meta(const uint8_t *buf, size_t len, char **key_out,
+                      struct stash_meta *meta) {
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + len;
+    uint32_t magic = 0;
+    uint16_t etag_len = 0, key_len = 0;
+
+    memset(meta, 0, sizeof(*meta));
+    if (key_out) *key_out = NULL;
+    if (get_u32(&p, end, &magic) != 0 || magic != STASH_MAGIC) return -1;
+    if (p >= end || *p++ != STASH_VERSION) return -1;
+    if (p >= end) return -1;
+    meta->flags = *p++;
+    if (p + 2 > end) return -1;
+    p += 2;
+    if (get_u64(&p, end, &meta->size) != 0) return -1;
+    if (get_u64(&p, end, &meta->mtime) != 0) return -1;
+    if (get_u64(&p, end, &meta->crc64) != 0) return -1;
+    if (get_u64(&p, end, &meta->xxh3_lo) != 0) return -1;
+    if (get_u64(&p, end, &meta->xxh3_hi) != 0) return -1;
+    if (get_u16(&p, end, &etag_len) != 0) return -1;
+    if (etag_len > sizeof(meta->etag)) return -1;
+    if (p + etag_len > end) return -1;
+    if (etag_len > 0) memcpy(meta->etag, p, etag_len);
+    meta->etag_len = etag_len;
+    p += etag_len;
+    if (get_u16(&p, end, &key_len) != 0) return -1;
+    if (p + key_len > end) return -1;
+    if (key_out && key_len > 0) {
+        *key_out = malloc((size_t)key_len + 1);
+        if (!*key_out) return -1;
+        memcpy(*key_out, p, key_len);
+        (*key_out)[key_len] = '\0';
     }
-    
-    return stash_pwrite_full(fd, hdr, p - hdr, 0);
+    return 0;
 }
 
 /* Read metadata from file descriptor */
 int stash_meta_read(int fd, char **key_out, struct stash_meta *meta) {
-    uint8_t hdr[128];
-    ssize_t n = pread(fd, hdr, sizeof(hdr), 0);
-    if (n < 40) return -1;  /* Minimum header size */
-    
-    uint8_t *p = hdr;
-    
-    /* Check magic */
-    uint32_t magic = *(uint32_t *)p; p += 4;
-    if (magic != STASH_MAGIC) return -1;
-    
-    /* Version */
-    uint8_t version = *p++;
-    if (version != STASH_VERSION) return -1;
-    
-    meta->flags = *p++;
-    p += 2;  /* reserved */
-    
-    /* Fixed fields */
-    meta->size = *(uint64_t *)p; p += 8;
-    meta->mtime = *(uint64_t *)p; p += 8;
-    meta->crc64 = *(uint64_t *)p; p += 8;
-    meta->xxh3_lo = *(uint64_t *)p; p += 8;
-    meta->xxh3_hi = *(uint64_t *)p; p += 8;
-    
-    /* ETag */
-    meta->etag_len = *(uint16_t *)p; p += 2;
-    if (meta->etag_len > 0 && meta->etag_len <= 32) {
-        memcpy(meta->etag, p, meta->etag_len);
-        p += meta->etag_len;
-    } else {
-        meta->etag_len = 0;
+    uint8_t fixed[STASH_META_FIXED];
+    uint16_t etag_len, key_len;
+    const uint8_t *p;
+    ssize_t n;
+
+    if (key_out) *key_out = NULL;
+    n = pread(fd, fixed, sizeof(fixed), 0);
+    if (n != (ssize_t)sizeof(fixed)) return -1;
+    p = fixed + 48; /* etag_len sits at the end of the fixed prefix */
+    if (get_u16(&p, fixed + sizeof(fixed), &etag_len) != 0) return -1;
+    if (etag_len > 32) return -1;
+
+    /* fixed + etag + key_len, then the key itself */
+    size_t head = STASH_META_FIXED + etag_len + 2;
+    uint8_t *buf = malloc(head);
+    if (!buf) return -1;
+    n = pread(fd, buf, head, 0);
+    if (n != (ssize_t)head) {
+        free(buf);
+        return -1;
     }
-    
-    /* Key */
-    uint16_t key_len = *(uint16_t *)p; p += 2;
-    if (key_len > 0 && (size_t)(p - hdr + key_len) <= (size_t)n) {
-        *key_out = malloc(key_len + 1);
-        if (!*key_out) return -1;
-        memcpy(*key_out, p, key_len);
-        (*key_out)[key_len] = '\0';
-    } else {
-        *key_out = NULL;
+    p = buf + STASH_META_FIXED + etag_len;
+    if (get_u16(&p, buf + head, &key_len) != 0) {
+        free(buf);
+        return -1;
     }
-    
-    return 0;
+    free(buf);
+
+    size_t total = head + key_len;
+    buf = malloc(total);
+    if (!buf) return -1;
+    n = pread(fd, buf, total, 0);
+    if (n != (ssize_t)total) {
+        free(buf);
+        return -1;
+    }
+    int rc = parse_meta(buf, total, key_out, meta);
+    free(buf);
+    return rc;
 }
 
 /* Serialize metadata to buffer (for imsg) */
-size_t stash_meta_serialize(const struct stash_meta *meta, const char *key, uint8_t *buf, size_t buf_len) {
-    uint8_t *p = buf;
-    uint8_t *end = buf + buf_len;
-    
-    if (p + 40 > end) return 0;  /* Minimum size */
-    
-    *(uint32_t *)p = le32(STASH_MAGIC); p += 4;
+size_t stash_meta_serialize(const struct stash_meta *meta, const char *key,
+                            uint8_t *buf, size_t buf_len) {
+    size_t need = meta_need(meta, key);
+    uint8_t *p;
+    size_t key_len;
+
+    if (need == 0 || !buf || buf_len < need) return 0;
+    p = buf;
+    key_len = key ? strlen(key) : 0;
+    put_u32(&p, STASH_MAGIC);
     *p++ = STASH_VERSION;
     *p++ = meta->flags;
-    p += 2;
-    *(uint64_t *)p = le64(meta->size); p += 8;
-    *(uint64_t *)p = le64(meta->mtime); p += 8;
-    *(uint64_t *)p = le64(meta->crc64); p += 8;
-    *(uint64_t *)p = le64(meta->xxh3_lo); p += 8;
-    *(uint64_t *)p = le64(meta->xxh3_hi); p += 8;
-    *(uint16_t *)p = le16(meta->etag_len); p += 2;
-    if (meta->etag_len > 0 && p + meta->etag_len <= end) {
+    *p++ = 0;
+    *p++ = 0;
+    put_u64(&p, meta->size);
+    put_u64(&p, meta->mtime);
+    put_u64(&p, meta->crc64);
+    put_u64(&p, meta->xxh3_lo);
+    put_u64(&p, meta->xxh3_hi);
+    put_u16(&p, meta->etag_len);
+    if (meta->etag_len > 0) {
         memcpy(p, meta->etag, meta->etag_len);
         p += meta->etag_len;
     }
-    
-    uint16_t key_len = key ? strlen(key) : 0;
-    if (p + 2 + key_len > end) return 0;
-    *(uint16_t *)p = le16(key_len); p += 2;
+    put_u16(&p, (uint16_t)key_len);
     if (key_len > 0) {
         memcpy(p, key, key_len);
         p += key_len;
     }
-    
-    return p - buf;
+    return (size_t)(p - buf);
 }
 
 /* Deserialize metadata from buffer */
-int stash_meta_deserialize(const uint8_t *buf, size_t len, char **key_out, struct stash_meta *meta) {
-    const uint8_t *p = buf;
-    const uint8_t *end = buf + len;
-    
-    if (p + 40 > end) return -1;
-    
-    uint32_t magic = *(uint32_t *)p; p += 4;
-    if (magic != STASH_MAGIC) return -1;
-    
-    uint8_t version = *p++;
-    if (version != STASH_VERSION) return -1;
-    
-    meta->flags = *p++;
-    p += 2;
-    meta->size = *(uint64_t *)p; p += 8;
-    meta->mtime = *(uint64_t *)p; p += 8;
-    meta->crc64 = *(uint64_t *)p; p += 8;
-    meta->xxh3_lo = *(uint64_t *)p; p += 8;
-    meta->xxh3_hi = *(uint64_t *)p; p += 8;
-    meta->etag_len = *(uint16_t *)p; p += 2;
-    if (meta->etag_len > 0) {
-        if (p + meta->etag_len > end) return -1;
-        memcpy(meta->etag, p, meta->etag_len);
-        p += meta->etag_len;
-    }
-    
-    uint16_t key_len = *(uint16_t *)p; p += 2;
-    if (key_len > 0) {
-        if (p + key_len > end) return -1;
-        *key_out = malloc(key_len + 1);
-        if (!*key_out) return -1;
-        memcpy(*key_out, p, key_len);
-        (*key_out)[key_len] = '\0';
-    } else {
-        *key_out = NULL;
-    }
-    
-    return 0;
+int stash_meta_deserialize(const uint8_t *buf, size_t len, char **key_out,
+                           struct stash_meta *meta) {
+    if (!buf || !meta) return -1;
+    return parse_meta(buf, len, key_out, meta);
 }

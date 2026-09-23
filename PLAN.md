@@ -1,8 +1,31 @@
-Looking at @unix2mars for tone and naming, then wrapping the architecture, test gates, and rclone/regression plan into one build doc.Measure twice, cut once. Working name in the plan is **objd**; the rest of the names are in the bow. This is written for grok-build on OpenBSD first: privsep, ISC, C hot path, rclone as the first customer, `regress/` as the religion.
+# Status
 
-Save as `PLAN.md` at the repo root and point grok-build at it.
+Read this before the phases. Updated 2026-09-22. Do not restart Phase 0.
 
-```markdown
+Names are locked to the tree: daemon **objd**, library **libstash**, admin **stashctl**. Not `libobj`. Not `objctl`.
+
+Working through the parent on `127.0.0.1:9000`, for an object that fits in one imsg:
+
+- PUT, GET, HEAD, DELETE, LIST, and a single Range
+- PUT ETag is the MD5 of the bytes. HEAD `Content-Length` is the object size
+- imsg frame is `[uint32 BE length][uint8 type][payload]`, max 16384
+- types: 1 CONFIG, 2 REQUEST, 3 RESPONSE, 4 BODY, 5 SHUTDOWN
+- libstash builds. The unit test checks CRC64-NVME of `123456789`, a chunked CRC, a chunked mix, and a metadata round trip
+
+Not done. Do not build the next feature on top of these:
+
+- Object bytes still sit in a Perl scalar and in imsg type 4. A body over 16383 bytes gets **413** and the connection closes. That cap is a guard, not a design. The next session removes it: storage calls libstash, and the bytes never enter an SV or an imsg.
+- `acl.pl` is not on the request path. `net` accepts the access key string `minow` and does not check the signature.
+- `storage.pl` writes ordinary files under `data_dir/bucket/key`. It does not call libstash.
+- LIST is a directory read. No prefix, delimiter, max-keys, or continuation token.
+- No multipart, no pledge, no unveil. `regress/03-rclone-basic.sh` is not a passing gate yet.
+
+Next session, in this order, then stop at the end of each and run the tests that exist:
+
+1. One disk path. `stash_put_fd` / `stash_get_sendfile` do the I/O. Net does not grow a second copy. Delete the 413 cap when the body no longer rides in imsg.
+2. SigV4 in libstash, the yes/no in `acl`, 403 with no disk touch.
+3. Phase 3 rclone, below.
+
 # objd
 
 ISC. Perl control plane. C data plane. OpenBSD-shaped S3 object store.
@@ -372,6 +395,3 @@ When kicking grok-build, paste this as the job:
 
 If that stranger also smiles at the name Minnow, fine.
 If they need a cargo toolchain to compile a bucket, you built the wrong animal.
-```
-
-That is the whole bow: one daemon family, C where tight loops live, rclone as the tape measure, and a regress liturgy that refuses a lucky first pass.

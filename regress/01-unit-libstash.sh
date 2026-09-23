@@ -26,6 +26,7 @@ cd /home/todd/git/sw/minow
 cat > test_libstash.c << 'TESTEOF'
 #include "stash.h"
 #include "crc64_nvme.h"
+#include "xxhash.h"
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
@@ -38,6 +39,12 @@ void test_crc64() {
     uint64_t crc = stash_crc64_nvme(test, 9, CRC64_NVME_INIT);
     assert(crc == 0xEF35199CC85959A0ULL);
     printf("CRC64 test passed\n");
+    uint64_t run = CRC64_NVME_INIT;
+    run = crc64_nvme_update(run, test, 4);
+    run = crc64_nvme_update(run, test + 4, 5);
+    run ^= CRC64_NVME_XOR;
+    assert(run == crc);
+    printf("CRC64 chunk test passed\n");
 }
 
 void test_xxh3() {
@@ -45,6 +52,13 @@ void test_xxh3() {
     uint64_t lo, hi;
     stash_xxh3_128(test, strlen(test), &lo, &hi);
     assert(lo != 0 || hi != 0);
+    XXH3_state_t st;
+    uint64_t clo, chi;
+    XXH3_128bits_reset(&st);
+    XXH3_128bits_update(&st, test, 5);
+    XXH3_128bits_update(&st, test + 5, strlen(test) - 5);
+    XXH3_128bits_digest(&st, &clo, &chi);
+    assert(clo == lo && chi == hi);
     printf("XXH3 test passed\n");
 }
 

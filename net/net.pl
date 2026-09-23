@@ -22,14 +22,17 @@ use IO::Socket::INET;
 use IO::Select;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(setuid setgid getpwnam);
-use File::Path qw(make_path);
-use Digest::MD5 qw(md5_hex);
-use Time::Local qw(timegm);
-use Cwd qw(getcwd);
 
 $| = 1;
 
 my $VERSION = "0.1.0";
+
+# One disk path: storage.pl. This process only speaks HTTP and imsg.
+die "net: must be started by objd\n" unless $ENV{OBJD_CHILD};
+
+# Type byte plus body must fit in one imsg. Larger objects are refused
+# until storage reads them itself. Do not raise this and keep the body in Perl.
+use constant IMSG_BODY_MAX => 16383;
 
 # Read config from parent via stdin.
 # Frame: [len:4][type:1][payload]. A bare payload (no type byte) is
@@ -55,10 +58,6 @@ my $user = $cfg{user} // "todd";
 my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
-
-# Initialize storage
-my $data_dir = $cfg{data_dir} // "/var/minow";
-make_path($data_dir) unless -d $data_dir;
 
 # Credentials
 my %credentials = (
@@ -153,14 +152,23 @@ sub handle_request {
     my ($method, $path, $version) = $req =~ /^(\S+) (\S+) HTTP\/(\d\.\d)/;
     return bad_request($c) unless $method && $path && $version;
     
-    # Parse headers
+    # Parse headers. Values do not keep the trailing CR.
     my %headers;
-    while ($req =~ /^([^:]+):\s*(.+)$/gm) {
+    while ($req =~ /^([^:\r\n]+):\s*([^\r\n]*)/gm) {
         $headers{lc($1)} = $2;
     }
     
+    my $content_length = 0;
+    if (exists $headers{'content-length'}) {
+        return fail_close($c, 400, "Bad Request")
+            unless $headers{'content-length'} =~ /^\d+$/;
+        $content_length = 0 + $headers{'content-length'};
+    }
+    if ($content_length > IMSG_BODY_MAX) {
+        return fail_close($c, 413, "Payload Too Large");
+    }
+    
     # Read body if Content-Length or chunked
-    my $content_length = $headers{'content-length'} // 0;
     my $is_chunked = ($headers{'transfer-encoding'} // '') =~ /chunked/i;
     my $body = "";
     
@@ -175,6 +183,8 @@ sub handle_request {
                 $c->{buf} .= $more;
             }
             last if length($c->{buf}) < $chunk_len;
+            return fail_close($c, 413, "Payload Too Large")
+                if length($body) + $chunk_len > IMSG_BODY_MAX;
             $body .= substr($c->{buf}, 0, $chunk_len, "");
             $c->{buf} =~ s/^\r\n//;
         }
@@ -202,140 +212,21 @@ sub handle_request {
         $key =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;  # URL decode
         
         print STDERR "Routing: bucket=$bucket key='$key'\n";
-        
-        if ($key eq '') {
-            # List operation on bucket - forward to storage
-            print STDERR "Routing to LIST handler\n";
-            my $result = forward_to_storage('LIST', $bucket, '', \%headers, '', 0);
-            print STDERR "LIST handler returned: status=" . $result->{status} . ", body_len=" . length($result->{body} // "") . "\n";
-            complete_or_queue($c, $result);
-            return;
-        }
-        
-        # Check auth
+
         my $allowed = check_auth(\%headers, $method, $bucket, $key, $body);
         unless ($allowed) {
             return send_response($c, 403, "Forbidden", "");
         }
-        
-        # Forward to storage child via imsg
-        my $result = forward_to_storage($method, $bucket, $key, \%headers, $body, $content_length);
+
+        my $op = ($key eq '') ? 'LIST' : $method;
+        my $result = forward_to_storage($op, $bucket, $key, \%headers, $body,
+                                        $key eq '' ? 0 : $content_length);
         complete_or_queue($c, $result);
     } elsif ($path eq "/") {
         # List buckets - not implemented yet
         send_response($c, 501, "Not Implemented", "");
     } else {
         bad_request($c);
-    }
-}
-
-sub handle_storage {
-    my ($method, $bucket, $key, $headers, $body) = @_;
-    
-    # Create bucket directory
-    my $bucket_path = "$data_dir/$bucket";
-    make_path($bucket_path) unless -d $bucket_path;
-    
-    if ($method eq 'PUT') {
-        my $tmp_path = "$data_dir/$bucket/$key.tmp.$$";
-        open(my $fh, '>', $tmp_path) or return { status => 500, msg => "Cannot create temp file" };
-        print $fh $body;
-        close($fh);
-        rename($tmp_path, "$data_dir/$bucket/$key");
-        my $etag = '"' . md5_hex($body) . '"';
-        return { status => 200, msg => "OK", body => "", headers => { "ETag" => $etag } };
-    } elsif ($method eq 'GET') {
-        my $path = "$data_dir/$bucket/$key";
-        unless (-f $path) {
-            return { status => 404, msg => "Not Found" };
-        }
-        my $range = $headers->{'range'};
-        my ($offset, $length) = (0, -s $path);
-        if ($range && $range =~ /bytes=(\d+)-(\d*)/) {
-            $offset = $1;
-            $length = ($2 ? $2 - $1 + 1 : $length - $offset);
-        }
-        open(my $fh, '<', $path) or return { status => 500, msg => "Cannot open file" };
-        seek($fh, $offset, 0);
-        read($fh, my $body, $length);
-        close($fh);
-        return { status => 200, msg => "OK", body => $body, headers => {} };
-    } elsif ($method eq 'HEAD') {
-        my $path = "$data_dir/$bucket/$key";
-        unless (-f $path) {
-            return { status => 404, msg => "Not Found" };
-        }
-        my $size = -s $path;
-        return { status => 200, msg => "OK", body => "",
-                 headers => { "Content-Length" => $size } };
-    } elsif ($method eq 'DELETE') {
-        my $path = "$data_dir/$bucket/$key";
-        unless (-f $path) {
-            return { status => 404, msg => "Not Found" };
-        }
-        unlink($path);
-        return { status => 204, msg => "No Content", body => "", headers => {} };
-    } elsif ($method eq 'LIST') {
-        print STDERR "LIST: ENTERING handler\n";
-        my $bucket_path = "$data_dir/$bucket";
-        print STDERR "LIST: bucket_path=$bucket_path\n";
-        unless (-d $bucket_path) {
-            print STDERR "LIST: not a directory\n";
-            return { status => 404, msg => "Not Found" };
-        }
-        print STDERR "LIST: opendir '$bucket_path' (exists: " . (-d $bucket_path ? 1 : 0) . ", readable: " . (-r $bucket_path ? 1 : 0) . ", writable: " . (-w $bucket_path ? 1 : 0) . ")\n";
-        my $dh;
-        my $cwd = getcwd() || "unknown";
-        print STDERR "LIST: cwd='$cwd' euid=$> egid=$) uid=$< gid=$)\n";
-        my $abs_path = $bucket_path;
-        $abs_path = "/$abs_path" unless $abs_path =~ m{^/};
-        print STDERR "LIST: abs_path='$abs_path'\n";
-        print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
-
-        unless (opendir($dh, $bucket_path)) {
-            my $err = $! || "unknown error";
-            my $errnum = $! + 0;
-            print STDERR "LIST: opendir failed: err='$err' errnum=$errnum (errno: $!)\n";
-            print STDERR "LIST: bucket_path='$bucket_path' exists=" . (-d $bucket_path ? 1 : 0) . " readable=" . (-r $bucket_path ? 1 : 0) . " writable=" . (-w $bucket_path ? 1 : 0) . " euid=$> egid=$) uid=$< gid=$)\n";
-            print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
-            return { status => 500, msg => "Cannot read bucket: $err (errno=$!)" };
-        }
-        print STDERR "LIST: opendir success\n";
-        my @keys;
-        while (my $entry = readdir($dh)) {
-            next if $entry =~ /^\./;
-            next if $entry =~ /\.tmp\.\d+$/;
-            push @keys, $entry;
-        }
-        closedir($dh);
-        print STDERR "LIST: keys=" . join(",", @keys) . "\n";
-        
-        my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>\n";
-        for my $k (@keys) {
-            my $path = "$data_dir/$bucket/$k";
-            my $size = -s $path;
-            my $mtime = (stat($path))[9];
-            # Format mtime as ISO8601 UTC
-            my @gmt = gmtime($mtime);
-            my $mtime_str = sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ",
-                $gmt[5] + 1900, $gmt[4] + 1, $gmt[3],
-                $gmt[2], $gmt[1], $gmt[0]);
-            $xml .= "  <Contents>\n";
-            $xml .= "    <Key>$k</Key>\n";
-            $xml .= "    <Size>$size</Size>\n";
-            $xml .= "    <LastModified>$mtime_str</LastModified>\n";
-            $xml .= "  </Contents>\n";
-        }
-        $xml .= "</ListBucketResult>\n";
-        print STDERR "LIST XML len: " . length($xml) . "\n";
-        print STDERR "LIST returning, calling send_response\n";
-        print STDERR "LIST: body length = " . length($xml) . "\n";
-        print STDERR "LIST: about to call send_response\n";
-        my $result = { status => 200, msg => "OK", body => $xml, headers => { 'Content-Type' => 'application/xml' } };
-        print STDERR "LIST: result created, returning\n";
-        return $result;
-    } else {
-        return { status => 501, msg => "Not Implemented" };
     }
 }
 
@@ -354,34 +245,19 @@ sub check_auth {
 # Forward storage request to parent (which routes to storage child)
 sub forward_to_storage {
     my ($method, $bucket, $key, $headers, $body, $content_length) = @_;
-    
-    # Check if we're running under parent via environment variable
-    my $is_standalone = !$ENV{OBJD_CHILD};
-    
-    if (!$is_standalone) {
-        # Running under parent - use imsg (async)
-        # Send REQUEST message to parent
-        my $payload = join("\0", $method, $bucket // "", $key // "",
-                           $content_length // 0,
-                           map { "$_=" . ($headers->{$_} // "") } keys %$headers,
-                           "");
-        print STDERR "forward_to_storage: sending REQUEST method=$method bucket=$bucket key=$key cl=$content_length\n";
-        send_imsg(\*STDOUT, 2, $payload);  # REQUEST type
-        
-        # If there's a body, send BODY message
-        if ($body && length($body) > 0) {
-            print STDERR "forward_to_storage: sending BODY len=" . length($body) . "\n";
-            send_imsg(\*STDOUT, 4, $body);  # BODY type
-        }
-        
-        # Return a placeholder - response will be handled asynchronously via main loop
-        # The caller should NOT wait for response here
-        return { status => 0, msg => "pending", body => "", headers => {} };
-    } else {
-        # Standalone mode - call handle_storage directly
-        print STDERR "forward_to_storage: standalone mode, calling handle_storage directly\n";
-        return handle_storage($method, $bucket, $key, $headers, $body);
+
+    my $payload = join("\0", $method, $bucket // "", $key // "",
+                       $content_length // 0,
+                       map { "$_=" . ($headers->{$_} // "") } keys %$headers,
+                       "");
+    print STDERR "forward_to_storage: sending REQUEST method=$method bucket=$bucket key=$key cl=$content_length\n";
+    send_imsg(\*STDOUT, 2, $payload);
+
+    if ($body && length($body) > 0) {
+        print STDERR "forward_to_storage: sending BODY len=" . length($body) . "\n";
+        send_imsg(\*STDOUT, 4, $body);
     }
+    return { status => 0, msg => "pending", body => "", headers => {} };
 }
 
 sub send_response {
@@ -419,12 +295,18 @@ sub send_response {
     }
 }
 
+sub fail_close {
+    my ($c, $status, $msg) = @_;
+    my $fn = fileno($c->{sock});
+    send_response($c, $status, $msg, "");
+    $sel->remove($c->{sock});
+    delete $clients{$fn} if defined $fn;
+    $c->{sock}->close();
+}
+
 sub bad_request {
     my ($c) = @_;
-    send_response($c, 400, "Bad Request", "");
-    $c->{sock}->close();
-    $sel->remove($c->{sock});
-    delete $clients{fileno($c->{sock})};
+    fail_close($c, 400, "Bad Request");
 }
 
 # Queue a client until storage replies, or answer immediately.
@@ -479,7 +361,3 @@ sub recv_imsg {
 }
 
 # Simple md5 for ETag
-sub compute_etag {
-    my ($data) = @_;
-    return md5_hex($data);
-}

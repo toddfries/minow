@@ -114,7 +114,18 @@ sub recv_imsg {
     my $hdr = read_full($sock_rd, 4);
     return unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    return if !defined $len || $len > 16384 || $len < 1;
+    return if !defined $len || $len < 1;
+    if ($len > 16384) {
+        # Drop the frame. Leaving it in the pipe desynchronizes every child.
+        my $left = $len;
+        while ($left > 0) {
+            my $n = $left > 8192 ? 8192 : $left;
+            my $got = sysread($sock_rd, my $junk, $n);
+            return if !defined $got || $got == 0;
+            $left -= $got;
+        }
+        return;
+    }
     my $data = read_full($sock_rd, $len);
     return unless defined $data;
     # Format: len:4, type:1, payload...

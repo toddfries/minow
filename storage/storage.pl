@@ -49,15 +49,7 @@ my $data_dir = $cfg{data_dir} // "/var/minow";
 make_path($data_dir) unless -d $data_dir;
 
 print STDERR "storage: started, data_dir=$data_dir\n";
-
-# Try to load libstash Perl binding
-eval {
-    require libstash;
-    libstash->import(qw(:all));
-};
-if ($@) {
-    print STDERR "storage: WARNING - libstash Perl binding not available, using stub\n";
-}
+print STDERR "storage: files in this process; libstash is not on this path yet\n";
 
 # Main loop - read imsg from stdin, write responses to stdout
 while (1) {
@@ -91,19 +83,27 @@ while (1) {
     if ($method eq 'PUT') {
         # Next frame is BODY: [len:4][type:1][bytes]
         my $body_data = "";
+        my $body_ok = 1;
         if (($content_length // 0) > 0) {
             my $hdr2;
-            last unless read(STDIN, $hdr2, 4) == 4;
-            my ($len2) = unpack("N", $hdr2);
-            last if !defined $len2 || $len2 > 16384 || $len2 < 1;
-            my $frame;
-            last unless read(STDIN, $frame, $len2) == $len2;
-            my $type2 = ord(substr($frame, 0, 1));
-            if ($type2 == 4) {
-                $body_data = substr($frame, 1);
+            $body_ok = read(STDIN, $hdr2, 4) == 4;
+            my $len2 = $body_ok ? unpack("N", $hdr2) : 0;
+            $body_ok = 0 if !$body_ok || !defined $len2 || $len2 > 16384 || $len2 < 1;
+            if ($body_ok) {
+                my $frame;
+                $body_ok = read(STDIN, $frame, $len2) == $len2;
+                if ($body_ok && ord(substr($frame, 0, 1)) == 4) {
+                    $body_data = substr($frame, 1);
+                } else {
+                    $body_ok = 0;
+                }
             }
         }
-        $result = handle_put($bucket, $key, $body_data, \%headers);
+        if ($body_ok) {
+            $result = handle_put($bucket, $key, $body_data, \%headers);
+        } else {
+            $result = { status => 500, msg => "Incomplete Body" };
+        }
     } elsif ($method eq 'GET') {
         $result = handle_get($bucket, $key, \%headers);
     } elsif ($method eq 'HEAD') {
@@ -132,33 +132,14 @@ sub handle_put {
     my $bucket_path = "$data_dir/$bucket";
     make_path($bucket_path) unless -d $bucket_path;
     
-    # Compute metadata
-    my $size = length($body);
-    my $mtime = time();
-    
-    # Try to use libstash if available
-    if (defined &libstash::stash_put_fd) {
-        # Use libstash C binding
-        my $tmp_path = "$bucket_path/$key.tmp.$$";
-        open(my $fh, '>', $tmp_path) or return { status => 500, msg => "Cannot create temp file" };
-        print $fh $body;
-        close($fh);
-        
-        # Rename to final
-        rename($tmp_path, "$bucket_path/$key");
-        my $etag = '"' . md5_hex($body) . '"';
-        return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
-    } else {
-        # Fallback: direct file write
-        my $tmp_path = "$bucket_path/$key.tmp.$$";
-        open(my $fh, '>', $tmp_path) or return { status => 500, msg => "Cannot create temp file" };
-        print $fh $body;
-        close($fh);
-        
-        rename($tmp_path, "$bucket_path/$key");
-        my $etag = '"' . md5_hex($body) . '"';
-        return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
-    }
+    my $tmp_path = "$bucket_path/$key.tmp.$$";
+    open(my $fh, '>', $tmp_path) or return { status => 500, msg => "Cannot create temp file" };
+    print $fh $body;
+    close($fh);
+    rename($tmp_path, "$bucket_path/$key")
+        or return { status => 500, msg => "Cannot commit object" };
+    my $etag = '"' . md5_hex($body) . '"';
+    return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
 }
 
 sub handle_get {

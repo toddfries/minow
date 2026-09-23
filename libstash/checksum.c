@@ -23,7 +23,7 @@
 #include "crc64_nvme.h"
 #include "xxhash.h"
 
-/* CRC64-NVME (S3 CRC64) */
+/* One buffer. Final XOR is included, so the result is not a running state. */
 uint64_t stash_crc64_nvme(const void *data, size_t len, uint64_t crc) {
     return crc64_nvme_update(crc, data, len) ^ CRC64_NVME_XOR;
 }

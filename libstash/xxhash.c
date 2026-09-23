@@ -203,52 +203,9 @@ uint64_t XXH3_64bits(const void *input, size_t len) {
     }
 }
 
-/* XXH3 128-bit */
+/* One definition for a whole buffer and for a chunked update.
+ * This is the in-tree mixer, not upstream XXH3. */
 void XXH3_128bits(const void *input, size_t len, uint64_t *out_lo, uint64_t *out_hi) {
-    const uint8_t *p = (const uint8_t *)input;
-
-    if (len <= 16) {
-        uint64_t a = len * XXH_PRIME_5;
-        uint64_t b = len * XXH_PRIME_5;
-        if (len >= 8) {
-            a ^= XXH_readLE64(p);
-            b ^= XXH_readLE64(p + len - 8);
-        } else if (len > 0) {
-            a ^= p[0];
-            a |= (uint64_t)p[len >> 1] << 8;
-            a |= (uint64_t)p[len - 1] << 16;
-            b ^= a;
-        }
-        a = XXH3_avalanche(a);
-        b = XXH3_avalanche(b);
-        *out_lo = a;
-        *out_hi = b;
-        return;
-    }
-
-    if (len <= 240) {
-        uint64_t acc[8];
-        for (int i = 0; i < 8; i++) acc[i] = 0;
-        
-        size_t ptr = 0;
-        while (ptr + 32 <= len) {
-            XXH3_accumulate_512(acc, p + ptr, XXH3_kSecret + ptr);
-            ptr += 32;
-        }
-        
-        uint64_t lo = 0, hi = 0;
-        for (int i = 0; i < 8; i++) {
-            lo ^= acc[2*i];
-            hi ^= acc[2*i+1];
-        }
-        lo = XXH3_avalanche(lo);
-        hi = XXH3_avalanche(hi);
-        *out_lo = lo;
-        *out_hi = hi;
-        return;
-    }
-
-    /* Large input - use streaming */
     XXH3_state_t state;
     XXH3_128bits_reset(&state);
     XXH3_128bits_update(&state, input, len);
@@ -272,62 +229,45 @@ int XXH3_128bits_reset(XXH3_state_t *statePtr) {
     return 0;
 }
 
+/* accumulate_512 reads 64 bytes. Feed it 64-byte stripes so no byte is dropped. */
 int XXH3_128bits_update(XXH3_state_t *statePtr, const void *input, size_t len) {
     if (!statePtr) return -1;
     const uint8_t *p = (const uint8_t *)input;
-    const uint8_t *end = p + len;
-    
-    if (statePtr->buffered + len <= XXH3_SECRET_SIZE) {
-        memcpy(statePtr->buffer + statePtr->buffered, p, len);
-        statePtr->buffered += len;
-        statePtr->total_len += len;
-        return 0;
-    }
+    size_t left = len;
 
-    /* Flush buffer first */
-    if (statePtr->buffered > 0) {
-        size_t take = XXH3_SECRET_SIZE - statePtr->buffered;
+    statePtr->total_len += len;
+    while (left > 0) {
+        size_t room = 64 - statePtr->buffered;
+        size_t take = left < room ? left : room;
         memcpy(statePtr->buffer + statePtr->buffered, p, take);
-        XXH3_accumulate_512(statePtr->acc, statePtr->buffer, XXH3_kSecret);
-        statePtr->buffered = 0;
-        statePtr->total_len += take;
+        statePtr->buffered += take;
         p += take;
+        left -= take;
+        if (statePtr->buffered == 64) {
+            XXH3_accumulate_512(statePtr->acc, statePtr->buffer, XXH3_kSecret);
+            statePtr->buffered = 0;
+        }
     }
-
-    /* Process full blocks */
-    while (p + XXH3_SECRET_SIZE <= end) {
-        XXH3_accumulate_512(statePtr->acc, p, XXH3_kSecret);
-        statePtr->total_len += XXH3_SECRET_SIZE;
-        p += XXH3_SECRET_SIZE;
-    }
-
-    /* Remainder to buffer */
-    if (p < end) {
-        size_t rem = end - p;
-        memcpy(statePtr->buffer, p, rem);
-        statePtr->buffered = rem;
-        statePtr->total_len += rem;
-    }
-
     return 0;
 }
 
 void XXH3_128bits_digest(const XXH3_state_t *statePtr, uint64_t *out_lo, uint64_t *out_hi) {
-    uint64_t acc[8];
+    uint64_t acc[16];
+    uint8_t tail[64];
     memcpy(acc, statePtr->acc, sizeof(acc));
-    
-    /* Process buffered data */
+
     if (statePtr->buffered > 0) {
-        memset((void *)(statePtr->buffer + statePtr->buffered), 0, XXH3_SECRET_SIZE - statePtr->buffered);
-        XXH3_accumulate_512(acc, statePtr->buffer, XXH3_kSecret);
+        memset(tail, 0, sizeof(tail));
+        memcpy(tail, statePtr->buffer, statePtr->buffered);
+        XXH3_accumulate_512(acc, tail, XXH3_kSecret);
     }
 
     XXH3_scrambleAcc(acc, XXH3_kSecret);
-    
+
     uint64_t lo = 0, hi = 0;
     for (int i = 0; i < 8; i++) {
-        lo ^= acc[2*i];
-        hi ^= acc[2*i+1];
+        lo ^= acc[2 * i];
+        hi ^= acc[2 * i + 1];
     }
     lo = XXH3_avalanche(lo);
     hi = XXH3_avalanche(hi);

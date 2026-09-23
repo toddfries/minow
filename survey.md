@@ -1,3 +1,8 @@
+# Model note
+
+Not architecture and not the build plan. That is `PLAN.md`.
+This file records which model to point at Perl, imsg, and libstash.
+
 ## User
 
 run 'grok-test models' and determine which one(s) would be best suited for working on a perl project with complex logic message passing forked processes linked with c to serve s3.

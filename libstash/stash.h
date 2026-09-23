@@ -47,10 +47,10 @@ enum stash_err {
 struct stash_meta {
 	uint64_t size;          /* object size in bytes */
 	uint64_t mtime;         /* modification time (unix epoch) */
-	uint32_t crc64;         /* CRC64-NVME of object data */
-	uint32_t xxh3_lo;       /* xxh3 low 32 bits */
-	uint32_t xxh3_hi;       /* xxh3 high 32 bits */
-	uint8_t  etag[32];      /* hex-encoded SHA256 or multipart ETag */
+	uint64_t crc64;         /* CRC64-NVME, finalized */
+	uint64_t xxh3_lo;       /* in-tree 128-bit mix, low half */
+	uint64_t xxh3_hi;       /* in-tree 128-bit mix, high half */
+	uint8_t  etag[32];      /* raw etag bytes, not hex; etag_len is the count */
 	uint16_t etag_len;
 	uint8_t  flags;         /* STASH_F_* */
 	uint8_t  reserved[3];
@@ -92,7 +92,8 @@ int stash_sigv4_verify(const char *access_key, const char *secret_key,
                        const char *canonical_request,
                        size_t canonical_len);
 
-/* Checksums */
+/* One buffer, then the final XOR. Do not chain this; the return value
+ * is finished. A running CRC uses crc64_nvme_update and XORs once. */
 uint64_t stash_crc64_nvme(const void *data, size_t len, uint64_t crc);
 void stash_xxh3_128(const void *data, size_t len, uint64_t *out_lo, uint64_t *out_hi);
 

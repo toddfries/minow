@@ -1,4 +1,3 @@
-```markdown
 # Deimos / objd — steal this from renterd
 
 Not the chain. Not hostd. Not Siacoin. The *shape* of an object that can
@@ -61,7 +60,7 @@ wipe of data+parity.
 Inventory must record `(stripe, shard_index, domain_id)`. Health is
 “how many unique domains still answer,” not “how many files exist.”
 
-**Regress.** Force two shards onto one domain in a debug build; `objctl`
+**Regress.** Force two shards onto one domain in a debug build; `stashctl`
 must refuse or scream. Pull one disk; objects with enough remaining
 domains still GET.
 
@@ -107,9 +106,9 @@ The opposite too: one dead child process is not 20 dead hosts.
 
 **objd version.**
 
-- `objctl health` per object and per stripe: `have/need`, domain list,
+- `stashctl health` per object and per stripe: `have/need`, domain list,
   last verified checksum.
-- Repair is an explicit job in v2 (`objctl heal`), not a silent
+- Repair is an explicit job in v2 (`stashctl heal`), not a silent
   marketplace loop in v1.
 - Define cutoff in config (`heal_below = 3` of `4+2`), not in folklore.
 - Verification is checksum/Merkle-of-shard or whole-stripe hash. “File
@@ -142,7 +141,7 @@ shrine.
 - Backup test: destroy metadata, keep disks, document what is
   recoverable. If the answer is “nothing,” the README must say so.
 
-**Regress.** `objctl dump-meta`, destroy meta, restore dump, rclone
+**Regress.** `stashctl dump-meta`, destroy meta, restore dump, rclone
 check. Optional: no dump, only disks — print the recovery percentage
 so we do not lie.
 
@@ -166,7 +165,7 @@ wraps shards so a stolen shard is not even a clean RS piece.
 - Any byte that leaves the machine (second node, USB depot, IPN
   bundle): encrypt *before* the hop. Keys live with metadata, not in
   the bundle name.
-- Do not invent ChaCha in Perl. libobj calls a known AEAD.
+- Do not invent ChaCha in Perl. libstash calls a known AEAD.
 - IPN custody is “who holds the ciphertext,” not “who read the photo.”
 
 **Regress.** Two objects, two keys, swap ciphertext on disk, GET must
@@ -277,4 +276,3 @@ you can throw across a room, that is Deimos. MinOW is the package.
 objd is the daemon. They should steal Sia’s slab geometry when the
 bytes leave the hill — and they should not pretend a file contract is
 a substitute for a disk you actually have.
-```

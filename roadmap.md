@@ -1,6 +1,6 @@
 # MinOW / objd — enterprise S3 roadmap
 
-ISC. Perl control plane. C data plane (`libobj`). OpenBSD-first.
+ISC. Perl control plane. C data plane (`libstash`). OpenBSD-first.
 Package name **MinOW** (Minimal Object Works). Process name **objd**.
 Project name **Deimos**: the same objects, allowed to wait.
 
@@ -33,7 +33,7 @@ Until those are dull, we are not enterprise. We are a lab.
 1. Object bytes never enter a Perl scalar.
 2. `imsg` carries control only (small messages). Payload is fds,
    sendfile, or a bundle file.
-3. libobj calls known crypto (LibreSSL/`libcrypto`). No homemade HMAC.
+3. libstash calls known crypto (LibreSSL/`libcrypto`). No homemade HMAC.
 4. One coded shard per failure domain.
 5. Health is verified hashes and have/need, not “the daemon answered.”
 6. Metadata is snapshotted on purpose. Document what raw disks salvage.
@@ -60,13 +60,13 @@ surface. Enterprise here means *auditable*, not *maximal*.
 **Custody and delay domains.** A **cache** is a MinOW node with short
 RTT. A **depot** may be dark for hours. Regions are `earth`, `lunar`,
 `mars`, `transit` — clocks and contacts, not marketing AZs.
-`objctl destinations` lists one-way time and next pass.
-`objctl prove KEY` prints generation, hash, domains, who holds custody.
+`stashctl destinations` lists one-way time and next pass.
+`stashctl prove KEY` prints generation, hash, domains, who holds custody.
 
 **Piece identity.** Shards are `hash(ciphertext)`. Paths are a cache.
 Repair fetches a hash, not a superstition about folder layout.
 
-**The map is portable.** `objctl dump-meta` / restore is a first-class
+**The map is portable.** `stashctl dump-meta` / restore is a first-class
 drill. Losing the process tree must not mean folklore.
 
 **Receipt log.** Append-only hashes for committed objects and stripes.
@@ -86,7 +86,7 @@ you measure.
 | Idle RSS | ~100 MB class for an empty node |
 | 128 keepalives | No multi-gigabyte surprise |
 | 1 000 keepalives | Bounded by conn-state + inflight buffers, not object size in the net process |
-| 4 KiB PUT/GET | CPU/disk bound in libobj, not Perl |
+| 4 KiB PUT/GET | CPU/disk bound in libstash, not Perl |
 | 1 MiB–16 MiB GET | sendfile/splice; NIC or disk bound |
 | P99 vs mean | No GC story; inflight cap ⇒ 503 rather than collapse |
 | Build | `make` on a boring machine in well under a minute |
@@ -114,8 +114,8 @@ hides a copy into Perl.
 
 ### V1.1 — operator dignity
 
-- `objctl status`, drain, reload without dropping the listen socket
-- `objctl dump-meta` / restore; rclone check after restore
+- `stashctl status`, drain, reload without dropping the listen socket
+- `stashctl dump-meta` / restore; rclone check after restore
 - Metrics: RSS per role, inflight, have/need once EC exists
 - Documented upgrade: old packed records still GET
 
@@ -125,7 +125,7 @@ hides a copy into Perl.
 - Conservative RS on *owned* disks (2+1 or 4+2). Not WAN 10+20.
 - Inventory `(stripe, idx, domain_id, hash)`
 - Pack buffer for small objects; DELETE reclaim policy written down
-- `objctl health`, `objctl heal`
+- `stashctl health`, `stashctl heal`
 - Bit-flip a shard: fail closed or correct; never silent junk
 - One pulled disk: objects with enough domains still GET
 

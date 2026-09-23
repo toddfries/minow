@@ -21,6 +21,7 @@
 
 #include "stash.h"
 #include "crc64_nvme.h"
+#include "xxhash.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -101,7 +102,8 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     }
     
     uint64_t crc = CRC64_NVME_INIT;
-    uint64_t xxh_lo = 0, xxh_hi = 0;
+    XXH3_state_t xstate;
+    XXH3_128bits_reset(&xstate);
     size_t total = 0;
     
     while (1) {
@@ -122,8 +124,8 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
             return STASH_ERR_IO;
         }
         
-        crc = stash_crc64_nvme(buf->data, n, crc);
-        stash_xxh3_128(buf->data, n, &xxh_lo, &xxh_hi);
+        crc = crc64_nvme_update(crc, buf->data, n);
+        XXH3_128bits_update(&xstate, buf->data, n);
         total += n;
     }
     
@@ -156,7 +158,9 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     }
     
     struct stash_meta m = *meta;
-    m.crc64 = crc ^ CRC64_NVME_XOR;  /* Finalize CRC */
+    uint64_t xxh_lo = 0, xxh_hi = 0;
+    XXH3_128bits_digest(&xstate, &xxh_lo, &xxh_hi);
+    m.crc64 = crc ^ CRC64_NVME_XOR; /* once, after every byte */
     m.xxh3_lo = xxh_lo;
     m.xxh3_hi = xxh_hi;
     

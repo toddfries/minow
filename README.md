@@ -22,8 +22,10 @@ S3 when you share a clock. Bundles when you share a solar system.
 
 ## Status
 
-Pre-software. This README is the tape measure. Implementation follows
-`PLAN.md`. Measure twice. Cut once. Run `regress` three times.
+The parent answers small PUT, GET, HEAD, DELETE, LIST, and Range on
+`127.0.0.1:9000`. That path still copies object bytes through Perl and
+imsg. SigV4 is not checked. See the status block at the top of `PLAN.md`
+before adding a feature. Measure twice. Cut once. Run `regress` three times.
 
 ## Why
 
@@ -31,7 +33,7 @@ MinIO's license got sharp. RustFS is a fine animal if you like waiting on
 cargo and reading someone else's engine. This one is yours:
 
 - ISC, one page, OpenBSD-shaped
-- Perl control plane, C data plane (`libobj`)
+- Perl control plane, C data plane (`libstash`)
 - Privilege-separated processes, not one fat address space
 - Builds in seconds
 - rclone is the first customer, not a slide deck
@@ -48,8 +50,8 @@ behavior.
 | Deimos | Project. Delay domains. IPN when the sky allows. |
 | MinOW | Package, README grin, what you tell a human. |
 | objd | Parent daemon. Forks the rest. |
-| libobj | C core: SigV4, checksums, I/O, sendfile. Later: EC, bundles. |
-| objctl | Admin. Status, reload, no poetry. |
+| libstash | C core: SigV4, checksums, I/O, sendfile. Later: EC, bundles. |
+| stashctl | Admin. Status, reload, no poetry. |
 
 A **cache** is a MinOW node with short RTT. A **depot** is a Deimos node
 that may not see peers for hours. v1 is a cache that is honest about
@@ -87,9 +89,9 @@ rclone / aws-cli
      objd net     HTTP, sockets, no data files
         | imsg (control only, 16KiB cap)
         +-- objd acl        authz, no object bytes
-        +-- objd storage    disks + libobj
+        +-- objd storage    disks + libstash
                 |
-             libobj         HMAC, CRC, pwrite, sendfile
+             libstash       HMAC, CRC, pwrite, sendfile
 ```
 
 Rules that do not flex:
