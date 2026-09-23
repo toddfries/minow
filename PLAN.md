@@ -1,30 +1,24 @@
 # Status
 
-Read this before the phases. Updated 2026-09-22. Do not restart Phase 0.
+Read this before the phases. Updated 2026-09-23. Do not restart Phase 0.
 
 Names are locked to the tree: daemon **objd**, library **libstash**, admin **stashctl**. Not `libobj`. Not `objctl`.
 
-Working through the parent on `127.0.0.1:9000`, for an object that fits in one imsg:
+Working through the parent. Object bytes stay in libstash. imsg is control plus one client fd (`SCM_RIGHTS` on a `socketpair`).
 
-- PUT, GET, HEAD, DELETE, LIST, and a single Range
-- PUT ETag is the MD5 of the bytes. HEAD `Content-Length` is the object size
-- imsg frame is `[uint32 BE length][uint8 type][payload]`, max 16384
-- types: 1 CONFIG, 2 REQUEST, 3 RESPONSE, 4 BODY, 5 SHUTDOWN
-- libstash builds. The unit test checks CRC64-NVME of `123456789`, a chunked CRC, a chunked mix, and a metadata round trip
+- Signed PUT, GET, HEAD, DELETE, LIST, and a single Range. A 64 KiB object round-trips.
+- PUT ETag is the MD5 of the bytes. HEAD `Content-Length` is the object size.
+- imsg frame is `[uint32 BE length][uint8 type][payload]`, max 16384. Type 4 BODY is rejected.
+- `acl` checks SigV4 via `libstash`. A fake `Authorization` header is 403 and storage is not called. Secret for access key `minow` is `change-me`.
+- The unit test covers CRC64-NVME, a chunked mix, metadata, and the AWS SigV4 example vector.
 
-Not done. Do not build the next feature on top of these:
+Not done:
 
-- Object bytes still sit in a Perl scalar and in imsg type 4. A body over 16383 bytes gets **413** and the connection closes. That cap is a guard, not a design. The next session removes it: storage calls libstash, and the bytes never enter an SV or an imsg.
-- `acl.pl` is not on the request path. `net` accepts the access key string `minow` and does not check the signature.
-- `storage.pl` writes ordinary files under `data_dir/bucket/key`. It does not call libstash.
-- LIST is a directory read. No prefix, delimiter, max-keys, or continuation token.
+- LIST has no delimiter, max-keys, or continuation token.
+- The payload hash is checked as a header. The disk path does not yet compare it to the bytes it reads (`stash_sigv4_payload_digest_match` is the hook).
 - No multipart, no pledge, no unveil. `regress/03-rclone-basic.sh` is not a passing gate yet.
 
-Next session, in this order, then stop at the end of each and run the tests that exist:
-
-1. One disk path. `stash_put_fd` / `stash_get_sendfile` do the I/O. Net does not grow a second copy. Delete the 413 cap when the body no longer rides in imsg.
-2. SigV4 in libstash, the yes/no in `acl`, 403 with no disk touch.
-3. Phase 3 rclone, below.
+Next: Phase 3 rclone, below. Before that, and again before the step after it, check `xai.credits.credit_remaining_percent` and stop if it is 20 or lower.
 
 # objd
 

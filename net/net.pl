@@ -15,7 +15,7 @@
 
 # net.pl - HTTP/S3 header parse and routing for objd
 # ISC License
-# Headers only. The client fd is passed to storage, which reads the body.
+# Headers only. acl says yes or no. storage then owns the client fd.
 
 use strict;
 use warnings;
@@ -59,10 +59,6 @@ my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-my %credentials = (
-    'minow' => 'change-me',
-);
-
 my $listen_addr = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
 my ($host, $port) = split /:/, $listen_addr;
 
@@ -85,6 +81,9 @@ $SIG{TERM} = $SIG{INT} = sub {
 };
 
 my $sel = IO::Select->new($server, \*STDIN);
+# Auth replies are tagged "A". The client fd stays open, off select,
+# until acl answers. Storage then owns the fd. Bytes never sit in a scalar.
+my @pending_auth;
 
 while (1) {
     my @ready = $sel->can_read(1);
@@ -116,8 +115,21 @@ sub drain_parent {
     }
     if ($type == 4) {
         print STDERR "net: BODY frame rejected\n";
+        return;
     }
-    # RESPONSE (type 3) is unused: storage owns the client socket.
+    if ($type == 3 && defined $payload && $payload =~ /^A\0/) {
+        my $pend = shift @pending_auth;
+        my (undef, $ok) = split /\0/, $payload, 3;
+        if (!$pend) {
+            return;
+        }
+        if (($ok // "") eq "1") {
+            handoff($pend);
+        } else {
+            send_error($pend->{sock}, 403, "Forbidden");
+            finish_client($pend->{sel}, $pend->{sock});
+        }
+    }
 }
 
 sub handle_request {
@@ -147,13 +159,6 @@ sub handle_request {
     $bucket = url_decode($bucket);
     $key = url_decode($key);
 
-    my $allowed = check_auth($headers, $method, $bucket, $key, "");
-    if (!$allowed) {
-        send_error($sock, 403, "Forbidden");
-        finish_client($sel, $sock);
-        return;
-    }
-
     if (($headers->{"transfer-encoding"} // "") =~ /chunked/i) {
         send_error($sock, 400, "Bad Request");
         finish_client($sel, $sock);
@@ -181,27 +186,76 @@ sub handle_request {
             return;
         }
         $clen = $n;
-        if (($headers->{expect} // "") =~ /100-continue/i) {
-            write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
-        }
     }
 
-    my $payload = join("\0", $op, $bucket, $key, $clen,
-        map { "$_=" . $headers->{$_} } sort keys %$headers);
+    # Body stays in the kernel socket. Take the fd off select so those
+    # bytes are not parsed as another request while acl decides.
+    $sel->remove($sock);
+    queue_auth($sel, $sock, $method, $path, $query, $bucket, $key,
+               $headers, $op, $clen);
+}
+
+sub queue_auth {
+    my ($sel, $sock, $method, $path, $query, $bucket, $key, $headers,
+        $op, $clen) = @_;
+    if (($path // "") =~ /\0/ || ($query // "") =~ /\0/ ||
+        ($method // "") =~ /\0/) {
+        send_error($sock, 400, "Bad Request");
+        finish_client($sel, $sock);
+        return;
+    }
+    for my $hk (keys %$headers) {
+        if ($hk =~ /\0/ || ($headers->{$hk} // "") =~ /\0/) {
+            send_error($sock, 400, "Bad Request");
+            finish_client($sel, $sock);
+            return;
+        }
+    }
+    my $payload = join("\0",
+        "AUTH", $method, $path // "", $query // "",
+        $bucket // "", $key // "", $clen,
+        map { $_ . "=" . ($headers->{$_} // "") } sort keys %$headers);
     if (length($payload) > 16000) {
         send_error($sock, 431, "Request Header Fields Too Large");
         finish_client($sel, $sock);
         return;
     }
+    my $rc = Stash::imsg_send(fileno(STDOUT), 2, $payload, -1);
+    if ($rc != 0) {
+        print STDERR "net: auth send: $!\n";
+        send_error($sock, 500, "Internal Server Error");
+        finish_client($sel, $sock);
+        return;
+    }
+    push @pending_auth, {
+        sel => $sel,
+        sock => $sock,
+        headers => $headers,
+        op => $op,
+        bucket => $bucket,
+        key => $key,
+        clen => $clen,
+    };
+}
 
-    print STDERR "net: $op bucket=$bucket key=$key clen=$clen\n";
+sub handoff {
+    my ($pend) = @_;
+    my $sock = $pend->{sock};
+    my $headers = $pend->{headers};
+    if (($pend->{op} // "") eq "PUT" &&
+        ($headers->{expect} // "") =~ /100-continue/i) {
+        write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    my $payload = join("\0", $pend->{op}, $pend->{bucket}, $pend->{key},
+        $pend->{clen},
+        map { "$_=" . $headers->{$_} } sort keys %$headers);
+    print STDERR "net: $pend->{op} bucket=$pend->{bucket} key=$pend->{key} clen=$pend->{clen}\n";
     my $rc = Stash::imsg_send(fileno(STDOUT), 2, $payload, fileno($sock));
     if ($rc != 0) {
         print STDERR "net: imsg_send: $!\n";
         send_error($sock, 500, "Internal Server Error");
     }
-    # storage owns the client fd from here. Drop our copy.
-    finish_client($sel, $sock);
+    finish_client($pend->{sel}, $sock);
 }
 
 sub parse_request {
@@ -239,18 +293,6 @@ sub url_decode {
     my ($s) = @_;
     $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
     return $s;
-}
-
-sub check_auth {
-    my ($headers) = @_;
-
-    if (my $auth = $headers->{'authorization'}) {
-        if ($auth =~ /^AWS4-HMAC-SHA256\s+Credential=([^\/]+)\//) {
-            my $access_key = $1;
-            return exists $credentials{$access_key} ? 1 : 0;
-        }
-    }
-    return 0;
 }
 
 sub write_all {
