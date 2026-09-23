@@ -41,7 +41,7 @@ my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-print "acl: started\n";
+print STDERR "acl: started\n";
 
 # Simple credential store (in practice, load from config)
 my %credentials = (
@@ -96,7 +96,7 @@ while (1) {
     my $resp = $allowed ? "1" : "0";
     $resp .= "\0$msg" if $msg;
     
-    my $payload = pack("C a*", 3, $resp);
-    my $out = pack("N a*", length($payload), $payload);
+    my $out_payload = pack("C a*", 3, $resp);
+    my $out = pack("N a*", length($out_payload), $out_payload);
     print STDOUT $out;
 }

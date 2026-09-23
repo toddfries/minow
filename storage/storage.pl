@@ -21,6 +21,7 @@ use warnings;
 use POSIX qw(setuid setgid getpwnam);
 use File::Path qw(make_path);
 use Fcntl qw(O_RDWR O_CREAT O_EXCL O_RDONLY);
+use Digest::MD5 qw(md5_hex);
 
 $| = 1;
 
@@ -47,7 +48,7 @@ setuid($pw[2]) or die "setuid: $!";
 my $data_dir = $cfg{data_dir} // "/var/minow";
 make_path($data_dir) unless -d $data_dir;
 
-print "storage: started, data_dir=$data_dir\n";
+print STDERR "storage: started, data_dir=$data_dir\n";
 
 # Try to load libstash Perl binding
 eval {
@@ -55,7 +56,7 @@ eval {
     libstash->import(qw(:all));
 };
 if ($@) {
-    print "storage: WARNING - libstash Perl binding not available, using stub\n";
+    print STDERR "storage: WARNING - libstash Perl binding not available, using stub\n";
 }
 
 # Main loop - read imsg from stdin, write responses to stdout
@@ -86,55 +87,41 @@ while (1) {
         }
     }
     
-    my $status = 500;
-    my $msg = "Internal Error";
-    my $body = "";
-    
+    my $result;
     if ($method eq 'PUT') {
-        # Read body from next imsg (type 4 = BODY)
+        # Next frame is BODY: [len:4][type:1][bytes]
         my $body_data = "";
-        if ($content_length > 0) {
+        if (($content_length // 0) > 0) {
             my $hdr2;
-            my $ok = read(STDIN, $hdr2, 4) == 4;
-            if ($ok) {
-                my ($type2, $len2) = unpack("N N", $hdr2);
-                # Expect type 4 (BODY)
-                if ($type2 == 4) {
-                    my $body_data_inner;
-                    $ok = read(STDIN, my $body_data_inner, $len2) == $len2;
-                    $body_data = $body_data_inner if $ok;
-                }
+            last unless read(STDIN, $hdr2, 4) == 4;
+            my ($len2) = unpack("N", $hdr2);
+            last if !defined $len2 || $len2 > 16384 || $len2 < 1;
+            my $frame;
+            last unless read(STDIN, $frame, $len2) == $len2;
+            my $type2 = ord(substr($frame, 0, 1));
+            if ($type2 == 4) {
+                $body_data = substr($frame, 1);
             }
         }
-        
-        my $result = handle_put($bucket, $key, $body_data, \%headers);
-        $status = $result->{status};
-        $msg = $result->{msg};
-        $body = $result->{body} // "";
+        $result = handle_put($bucket, $key, $body_data, \%headers);
     } elsif ($method eq 'GET') {
-        my $result = handle_get($bucket, $key, \%headers);
-        $status = $result->{status};
-        $msg = $result->{msg};
-        $body = $result->{body} // "";
+        $result = handle_get($bucket, $key, \%headers);
     } elsif ($method eq 'HEAD') {
-        my $result = handle_head($bucket, $key);
-        $status = $result->{status};
-        $msg = $result->{msg};
+        $result = handle_head($bucket, $key);
     } elsif ($method eq 'DELETE') {
-        my $result = handle_delete($bucket, $key);
-        $status = $result->{status};
-        $msg = $result->{msg};
+        $result = handle_delete($bucket, $key);
     } elsif ($method eq 'LIST') {
-        my $result = handle_list($bucket, $key, \%headers);
-        $status = $result->{status};
-        $msg = $result->{msg};
-        $body = $result->{body} // "";
+        $result = handle_list($bucket, $key, \%headers);
+    } else {
+        $result = { status => 400, msg => "Bad Request" };
     }
-    
-    my $resp = join("\0", $status, $msg, $body);
-    my $payload = pack("C a*", 3, $resp);
-    my $out = pack("N a*", length($payload), $payload);
-    print STDOUT $out;
+
+    my $rh = $result->{headers} // {};
+    my $htext = join("\n", map { "$_: $rh->{$_}" } sort keys %$rh);
+    my $resp = join("\0", $result->{status}, $result->{msg},
+                    $htext, $result->{body} // "");
+    my $out_payload = pack("C a*", 3, $resp);
+    print STDOUT pack("N a*", length($out_payload), $out_payload);
 }
 
 # Storage handlers
@@ -159,8 +146,8 @@ sub handle_put {
         
         # Rename to final
         rename($tmp_path, "$bucket_path/$key");
-        
-        return { status => 200, msg => "OK", body => "" };
+        my $etag = '"' . md5_hex($body) . '"';
+        return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
     } else {
         # Fallback: direct file write
         my $tmp_path = "$bucket_path/$key.tmp.$$";
@@ -169,8 +156,8 @@ sub handle_put {
         close($fh);
         
         rename($tmp_path, "$bucket_path/$key");
-        
-        return { status => 200, msg => "OK", body => "" };
+        my $etag = '"' . md5_hex($body) . '"';
+        return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
     }
 }
 
@@ -182,12 +169,22 @@ sub handle_get {
         return { status => 404, msg => "Not Found" };
     }
     
+    my $total = -s $path;
     my $range = $headers->{'range'};
-    my ($offset, $length) = (0, -s $path);
+    my ($offset, $length) = (0, $total);
+    my $status = 200;
+    my $msg = "OK";
+    my %rh;
     
     if ($range && $range =~ /bytes=(\d+)-(\d*)/) {
         $offset = $1;
-        $length = ($2 ? $2 - $1 + 1 : $length - $offset);
+        $length = (length($2) ? $2 - $1 + 1 : $total - $offset);
+        if ($offset < 0 || $length < 0 || $offset + $length > $total) {
+            return { status => 416, msg => "Range Not Satisfiable" };
+        }
+        $status = 206;
+        $msg = "Partial Content";
+        $rh{"Content-Range"} = "bytes $offset-" . ($offset + $length - 1) . "/$total";
     }
     
     open(my $fh, '<', $path) or return { status => 500, msg => "Cannot open file" };
@@ -195,7 +192,7 @@ sub handle_get {
     read($fh, my $body, $length);
     close($fh);
     
-    return { status => 200, msg => "OK", body => $body };
+    return { status => $status, msg => $msg, body => $body, headers => \%rh };
 }
 
 sub handle_head {
@@ -205,8 +202,9 @@ sub handle_head {
     unless (-f $path) {
         return { status => 404, msg => "Not Found" };
     }
-    
-    return { status => 200, msg => "OK" };
+    my $size = -s $path;
+    return { status => 200, msg => "OK", body => "",
+             headers => { "Content-Length" => $size } };
 }
 
 sub handle_delete {

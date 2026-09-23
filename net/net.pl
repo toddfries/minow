@@ -31,13 +31,22 @@ $| = 1;
 
 my $VERSION = "0.1.0";
 
-# Read config from parent via stdin (imsg format: 4-byte len + payload)
+# Read config from parent via stdin.
+# Frame: [len:4][type:1][payload]. A bare payload (no type byte) is
+# accepted so a hand-fed config still parses.
 my $config = "";
 {
-    my $hdr;
-    read(STDIN, $hdr, 4) == 4 or die "no config header";
+    my $hdr = read_full(\*STDIN, 4);
+    die "no config header" unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    read(STDIN, $config, $len) == $len or die "no config payload";
+    die "bad config length" if !defined $len || $len > 16384 || $len < 1;
+    my $data = read_full(\*STDIN, $len);
+    die "no config payload" unless defined $data;
+    if (length($data) >= 1 && ord(substr($data, 0, 1)) == 1) {
+        $config = substr($data, 1);
+    } else {
+        $config = $data;
+    }
 }
 my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
 
@@ -70,7 +79,7 @@ my $server = IO::Socket::INET->new(
 ) or die "listen: $!";
 
 $server->sockopt(TCP_NODELAY, 1);
-print "net: listening on $listen_addr\n";
+print STDERR "net: listening on $listen_addr\n";
 
 
 
@@ -82,16 +91,10 @@ $SIG{TERM} = $SIG{INT} = sub {
 
 my $sel = IO::Select->new($server);
 my %clients;
-my %pending_requests;  # Track pending requests by client fd
-my $request_counter = 0;
-
-# Add STDIN to select if running under parent
-my $is_standalone = !(-p STDIN);
-$sel->add(\*STDIN) unless $is_standalone;
-
-# Request tracking for async responses
-my %pending_requests;  # fd -> { client, method, bucket, key }
-my $request_counter = 0;
+# FIFO: storage handles one request at a time and replies in order.
+my @pending_clients;
+my $under_parent = $ENV{OBJD_CHILD} ? 1 : 0;
+$sel->add(\*STDIN) if $under_parent;
 
 # Main loop
 while (1) {
@@ -103,20 +106,22 @@ while (1) {
             $sel->add($client);
             $clients{fileno($client)} = { buf => "", sock => $client };
         } else {
-            if ($fh == \*STDIN) {
-                # Message from parent (storage response)
-                my $msg = recv_imsg(\*STDIN);
-                if (defined $msg) {
-                    # This is a response from storage - forward to correct client
-                    my ($status, $msg, @rest) = split /\0/, $msg;
-                    my $body = $rest[0] // "";
-                    # Find the client that made this request
-                    # For now, use the first pending request (we need proper request tracking)
-                    for my $fn (keys %pending_requests) {
-                        my $c = $pending_requests{$fn};
-                        delete $pending_requests{$fn};
-                        send_response($c, $status // 200, $msg // "OK", $body // "", $rest[0] // "");
-                        last;
+            if (fileno($fh) == fileno(STDIN)) {
+                # RESPONSE from storage, via the parent.
+                # payload: status \0 msg \0 header-lines \0 body
+                my ($type, $payload) = recv_imsg(\*STDIN);
+                if (defined $type && $type == 3) {
+                    my $c = shift @pending_clients;
+                    if ($c) {
+                        my ($status, $msg, $htext, $body) = split /\0/, $payload, 4;
+                        my %rh;
+                        for my $line (split /\n/, $htext // "") {
+                            if ($line =~ /^([^:]+):\s*(.*)$/) {
+                                $rh{$1} = $2;
+                            }
+                        }
+                        send_response($c, $status // 500, $msg // "Error",
+                                      $body // "", \%rh);
                     }
                 }
                 next;
@@ -203,8 +208,7 @@ sub handle_request {
             print STDERR "Routing to LIST handler\n";
             my $result = forward_to_storage('LIST', $bucket, '', \%headers, '', 0);
             print STDERR "LIST handler returned: status=" . $result->{status} . ", body_len=" . length($result->{body} // "") . "\n";
-            send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
-            print STDERR "After send_response\n";
+            complete_or_queue($c, $result);
             return;
         }
         
@@ -216,20 +220,7 @@ sub handle_request {
         
         # Forward to storage child via imsg
         my $result = forward_to_storage($method, $bucket, $key, \%headers, $body, $content_length);
-        
-        # Track pending request for async response handling
-        if (!$is_standalone) {
-            if ($result->{status} == 0 && $result->{msg} eq "pending") {
-                # Request was sent to parent, mark as pending
-                $pending_requests{fileno($c->{sock})} = $c;
-                return;  # Don't send response yet - will be sent when storage responds
-            } else {
-                # Got immediate response (shouldn't happen in async mode)
-                send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
-            }
-        } else {
-            send_response($c, $result->{status}, $result->{msg}, $result->{body}, $result->{headers});
-        }
+        complete_or_queue($c, $result);
     } elsif ($path eq "/") {
         # List buckets - not implemented yet
         send_response($c, 501, "Not Implemented", "");
@@ -274,7 +265,9 @@ sub handle_storage {
         unless (-f $path) {
             return { status => 404, msg => "Not Found" };
         }
-        return { status => 200, msg => "OK", body => "", headers => {} };
+        my $size = -s $path;
+        return { status => 200, msg => "OK", body => "",
+                 headers => { "Content-Length" => $size } };
     } elsif ($method eq 'DELETE') {
         my $path = "$data_dir/$bucket/$key";
         unless (-f $path) {
@@ -298,8 +291,7 @@ sub handle_storage {
         $abs_path = "/$abs_path" unless $abs_path =~ m{^/};
         print STDERR "LIST: abs_path='$abs_path'\n";
         print STDERR "LIST: real_uid=" . $< . " euid=$> egid=$)\n";
-        
-        my $dh;
+
         unless (opendir($dh, $bucket_path)) {
             my $err = $! || "unknown error";
             my $errnum = $! + 0;
@@ -369,8 +361,9 @@ sub forward_to_storage {
     if (!$is_standalone) {
         # Running under parent - use imsg (async)
         # Send REQUEST message to parent
-        my $payload = join("\0", $method, $bucket, $key, $content_length,
-                           map { "$_=$headers->{$_}" } keys %$headers,
+        my $payload = join("\0", $method, $bucket // "", $key // "",
+                           $content_length // 0,
+                           map { "$_=" . ($headers->{$_} // "") } keys %$headers,
                            "");
         print STDERR "forward_to_storage: sending REQUEST method=$method bucket=$bucket key=$key cl=$content_length\n";
         send_imsg(\*STDOUT, 2, $payload);  # REQUEST type
@@ -393,10 +386,16 @@ sub forward_to_storage {
 
 sub send_response {
     my ($c, $status, $msg, $body, $headers) = @_;
+    $body //= "";
     $headers //= {};
+    # HEAD carries the object size in Content-Length and an empty body.
+    my $clen = length($body);
+    if (exists $headers->{"Content-Length"}) {
+        $clen = delete $headers->{"Content-Length"};
+    }
     
     my $resp = "HTTP/1.1 $status $msg\r\n";
-    $resp .= "Content-Length: " . length($body) . "\r\n";
+    $resp .= "Content-Length: $clen\r\n";
     $resp .= "Connection: keep-alive\r\n";
     for my $h (keys %$headers) {
         $resp .= "$h: $headers->{$h}\r\n";
@@ -428,26 +427,55 @@ sub bad_request {
     delete $clients{fileno($c->{sock})};
 }
 
+# Queue a client until storage replies, or answer immediately.
+sub complete_or_queue {
+    my ($c, $result) = @_;
+    if ($under_parent && ($result->{status} // -1) == 0
+        && ($result->{msg} // "") eq "pending") {
+        push @pending_clients, $c;
+        return;
+    }
+    send_response($c, $result->{status}, $result->{msg},
+                  $result->{body} // "", $result->{headers});
+}
+
 # imsg helpers (length-prefixed with type byte)
 # Format: [len:4][type:1][payload...]
+# sysread/syswrite so select() is not blind to bytes sitting in a
+# PerlIO buffer.
+sub read_full {
+    my ($fh, $n) = @_;
+    my $buf = "";
+    while (length($buf) < $n) {
+        my $got = sysread($fh, my $chunk, $n - length($buf));
+        return if !defined $got || $got == 0;
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
 sub send_imsg {
     my ($sock, $type, $data) = @_;
     my $payload = pack("C a*", $type, $data // "");
     my $msg = pack("N a*", length($payload), $payload);
-    print $sock $msg;
+    my $off = 0;
+    while ($off < length($msg)) {
+        my $n = syswrite($sock, $msg, length($msg) - $off, $off);
+        return if !defined $n || $n == 0;
+        $off += $n;
+    }
 }
 
+# Returns (type, payload). Empty list on EOF or a short read.
 sub recv_imsg {
     my ($sock) = @_;
-    my $hdr;
-    return unless read($sock, $hdr, 4) == 4;
+    my $hdr = read_full($sock, 4);
+    return unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    return if $len > 16384;
-    my $data;
-    return unless read($sock, $data, $len) == $len;
-    my $type = ord(substr($data, 0, 1));
-    my $payload = substr($data, 1);
-    return pack("N a*", $type, $payload);
+    return if !defined $len || $len > 16384 || $len < 1;
+    my $data = read_full($sock, $len);
+    return unless defined $data;
+    return (ord(substr($data, 0, 1)), substr($data, 1));
 }
 
 # Simple md5 for ETag

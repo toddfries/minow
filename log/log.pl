@@ -41,7 +41,7 @@ my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-print "log: started\n";
+print STDERR "log: started\n";
 
 # Main loop - read imsg from stdin, write responses to stdout
 while (1) {
@@ -60,7 +60,7 @@ while (1) {
     print STDERR "LOG: $payload\n";
     
     my $resp = "1\0OK";
-    my $payload = pack("C a*", 3, $resp);
-    my $out = pack("N a*", length($payload), $payload);
+    my $out_payload = pack("C a*", 3, $resp);
+    my $out = pack("N a*", length($out_payload), $out_payload);
     print STDOUT $out;
 }

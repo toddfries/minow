@@ -48,6 +48,9 @@ sub create_socketpair {
     my ($parent_rd, $child_wr, $child_rd, $parent_wr);
     pipe($parent_rd, $child_wr) or die "pipe: $!";
     pipe($child_rd, $parent_wr) or die "pipe: $!";
+    # Pipes are block-buffered. A short CONFIG never reaches the child
+    # unless every end is flushed.
+    $_->autoflush(1) for ($parent_rd, $child_wr, $child_rd, $parent_wr);
     return ($parent_rd, $child_wr, $child_rd, $parent_wr);
 }
 
@@ -78,23 +81,43 @@ sub launch_child {
 
 # imsg protocol: 4-byte length (network order) + 1-byte type + payload
 # Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
+# sysread, not read: select() only sees bytes still in the kernel.
+# A buffered read() of the REQUEST also swallows the following BODY,
+# and the parent then waits until some later write wakes it.
+sub read_full {
+    my ($fh, $n) = @_;
+    my $buf = "";
+    while (length($buf) < $n) {
+        my $got = sysread($fh, my $chunk, $n - length($buf));
+        return if !defined $got || $got == 0;
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
 sub send_imsg {
     my ($sock_wr, $type, $data) = @_;
-    my $payload = pack("C N/a*", $type, $data // "");
+    # [len:4][type:1][payload]. Do not insert a second length; the
+    # children treat the first byte after len as the type.
+    my $payload = pack("C a*", $type, $data // "");
     my $msg = pack("N a*", length($payload), $payload);
-    print $sock_wr $msg;
+    my $off = 0;
+    while ($off < length($msg)) {
+        my $n = syswrite($sock_wr, $msg, length($msg) - $off, $off);
+        return if !defined $n || $n == 0;
+        $off += $n;
+    }
 }
 
 sub recv_imsg {
     my ($sock_rd) = @_;
-    my $hdr;
-    return unless read($sock_rd, $hdr, 4) == 4;
+    my $hdr = read_full($sock_rd, 4);
+    return unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    return if $len > 16384;
-    my $data;
-    return unless read($sock_rd, $data, $len) == $len;
+    return if !defined $len || $len > 16384 || $len < 1;
+    my $data = read_full($sock_rd, $len);
+    return unless defined $data;
     # Format: len:4, type:1, payload...
-    # Return (type, payload) for route_message
     my $type = ord(substr($data, 0, 1));
     my $payload = substr($data, 1);
     return ($type, $payload);
@@ -175,6 +198,7 @@ sub reload_config {
 sub build_config {
     return join("\0",
         "data_dir=$DATA_DIR",
+        "user=$USER",
         "buf_size=$BUF_SIZE",
         "pool_count=$POOL_COUNT",
         "fsync_data=$FSYNC_DATA",
