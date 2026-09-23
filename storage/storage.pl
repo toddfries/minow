@@ -13,227 +13,196 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-# storage.pl - Disk I/O via libstash for objd
+# storage.pl - disk I/O for objd
 # ISC License
+# The client fd arrives with the control imsg. libstash reads and writes
+# object bytes. This process writes the HTTP response on that same fd.
 
 use strict;
 use warnings;
+
+BEGIN {
+    for my $d ("lib", "../lib") {
+        if (-f "$d/Stash.pm") {
+            require lib;
+            lib->import($d);
+            last;
+        }
+    }
+}
+use Stash;
 use POSIX qw(setuid setgid getpwnam);
-use File::Path qw(make_path);
-use Fcntl qw(O_RDWR O_CREAT O_EXCL O_RDONLY);
-use Digest::MD5 qw(md5_hex);
 
 $| = 1;
+$SIG{PIPE} = "IGNORE";
+$SIG{TERM} = $SIG{INT} = sub { exit 0; };
 
-# Read config from parent via stdin (imsg format: len:4, type:1, payload)
-my $config = "";
-{
-    my $hdr;
-    read(STDIN, $hdr, 4) == 4 or die "no config header";
-    my ($len) = unpack("N", $hdr);
-    my $data;
-    read(STDIN, $data, $len) == $len or die "no config payload";
-    # Format: len:4, type:1, payload...
-    $config = substr($data, 1);
-}
-my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
+binmode(STDIN, ":unix");
+binmode(STDOUT, ":unix");
 
-# Drop privileges
+# stash_err values from stash.h
+use constant {
+    STASH_OK => 0,
+    STASH_ERR_INVAL => -1,
+    STASH_ERR_NOTFOUND => -6,
+};
+
+my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
+die "storage: no config\n" if !defined $type || $type != 1;
+POSIX::close($fd) if defined $fd && $fd >= 0;
+
+my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, ($payload // "");
+
 my $user = $cfg{user} // "todd";
 my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-# Initialize libstash
 my $data_dir = $cfg{data_dir} // "/var/minow";
-make_path($data_dir) unless -d $data_dir;
-
+my $buf_size = $cfg{buf_size} // 65536;
+my $pool_count = $cfg{pool_count} // 128;
+my $fsync_data = $cfg{fsync_data} // 1;
+my $rc = Stash::init($data_dir, $buf_size, $pool_count, $fsync_data);
+die "storage: stash_init failed: $rc\n" if $rc != STASH_OK;
 print STDERR "storage: started, data_dir=$data_dir\n";
-print STDERR "storage: files in this process; libstash is not on this path yet\n";
 
-# Main loop - read imsg from stdin, write responses to stdout
 while (1) {
-    my $hdr;
-    last unless read(STDIN, $hdr, 4) == 4;
-    my ($len) = unpack("N", $hdr);
-    last if $len > 16384;
-    my $data;
-    last unless read(STDIN, $data, $len) == $len;
-    
-    # Format: len:4, type:1, payload...
-    my $type = ord(substr($data, 0, 1));
-    my $payload = substr($data, 1);
-    
-    # Parse request
-    my @parts = split /\0/, $payload;
-    my $method = shift @parts;
-    my $bucket = shift @parts;
-    my $key = shift @parts;
-    my $content_length = shift @parts;
-    
+    my ($mtype, $body, $cfd) = Stash::imsg_recv(fileno(STDIN));
+    last if !defined $mtype || $mtype < 0;
+    if ($mtype == 5) {
+        POSIX::close($cfd) if defined $cfd && $cfd >= 0;
+        exit 0;
+    }
+    if ($mtype == 4) {
+        print STDERR "storage: BODY frame rejected\n";
+        POSIX::close($cfd) if defined $cfd && $cfd >= 0;
+        next;
+    }
+    if ($mtype != 2) {
+        POSIX::close($cfd) if defined $cfd && $cfd >= 0;
+        next;
+    }
+    if (!defined $cfd || $cfd < 0) {
+        print STDERR "storage: request without client fd\n";
+        next;
+    }
+    serve($body // "", $cfd);
+    POSIX::close($cfd);
+}
+
+sub serve {
+    my ($payload, $cfd) = @_;
+    my ($method, $bucket, $key, $clen, @rest) = split /\0/, $payload, -1;
+    $method //= "";
+    $bucket //= "";
+    $key //= "";
+    $clen //= "0";
+
     my %headers;
-    foreach my $part (@parts) {
-        if ($part =~ /=/) {
-            my ($k, $v) = split /=/, $part, 2;
-            $headers{lc($k)} = $v;
-        }
+    for my $part (@rest) {
+        next if !defined $part || $part eq "";
+        my ($k, $v) = split /=/, $part, 2;
+        next unless defined $k && defined $v;
+        $headers{lc($k)} = $v;
     }
-    
-    my $result;
-    if ($method eq 'PUT') {
-        # Next frame is BODY: [len:4][type:1][bytes]
-        my $body_data = "";
-        my $body_ok = 1;
-        if (($content_length // 0) > 0) {
-            my $hdr2;
-            $body_ok = read(STDIN, $hdr2, 4) == 4;
-            my $len2 = $body_ok ? unpack("N", $hdr2) : 0;
-            $body_ok = 0 if !$body_ok || !defined $len2 || $len2 > 16384 || $len2 < 1;
-            if ($body_ok) {
-                my $frame;
-                $body_ok = read(STDIN, $frame, $len2) == $len2;
-                if ($body_ok && ord(substr($frame, 0, 1)) == 4) {
-                    $body_data = substr($frame, 1);
-                } else {
-                    $body_ok = 0;
-                }
-            }
-        }
-        if ($body_ok) {
-            $result = handle_put($bucket, $key, $body_data, \%headers);
-        } else {
-            $result = { status => 500, msg => "Incomplete Body" };
-        }
-    } elsif ($method eq 'GET') {
-        $result = handle_get($bucket, $key, \%headers);
-    } elsif ($method eq 'HEAD') {
-        $result = handle_head($bucket, $key);
-    } elsif ($method eq 'DELETE') {
-        $result = handle_delete($bucket, $key);
-    } elsif ($method eq 'LIST') {
-        $result = handle_list($bucket, $key, \%headers);
+
+    print STDERR "storage: $method bucket=$bucket key=$key clen=$clen\n";
+    if ($method eq "PUT") {
+        do_put($cfd, $bucket, $key, $clen);
+    } elsif ($method eq "GET") {
+        do_get($cfd, $bucket, $key, \%headers);
+    } elsif ($method eq "HEAD") {
+        do_head($cfd, $bucket, $key);
+    } elsif ($method eq "DELETE") {
+        do_delete($cfd, $bucket, $key);
+    } elsif ($method eq "LIST") {
+        my $lrc = Stash::http_list($cfd, $bucket, $key);
+        print STDERR "storage: list rc=$lrc\n" if $lrc != 0;
     } else {
-        $result = { status => 400, msg => "Bad Request" };
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
     }
-
-    my $rh = $result->{headers} // {};
-    my $htext = join("\n", map { "$_: $rh->{$_}" } sort keys %$rh);
-    my $resp = join("\0", $result->{status}, $result->{msg},
-                    $htext, $result->{body} // "");
-    my $out_payload = pack("C a*", 3, $resp);
-    print STDOUT pack("N a*", length($out_payload), $out_payload);
 }
 
-# Storage handlers
-sub handle_put {
-    my ($bucket, $key, $body, $headers) = @_;
-    
-    # Create bucket directory
-    my $bucket_path = "$data_dir/$bucket";
-    make_path($bucket_path) unless -d $bucket_path;
-    
-    my $tmp_path = "$bucket_path/$key.tmp.$$";
-    open(my $fh, '>', $tmp_path) or return { status => 500, msg => "Cannot create temp file" };
-    print $fh $body;
-    close($fh);
-    rename($tmp_path, "$bucket_path/$key")
-        or return { status => 500, msg => "Cannot commit object" };
-    my $etag = '"' . md5_hex($body) . '"';
-    return { status => 200, msg => "OK", body => "", headers => { ETag => $etag } };
+sub do_put {
+    my ($cfd, $bucket, $key, $clen) = @_;
+    my ($prc, $etag) = Stash::put($bucket, $key, $cfd, $clen);
+    if (!defined $prc || $prc != STASH_OK) {
+        my $status = (defined $prc && $prc == STASH_ERR_INVAL) ? 400 : 500;
+        my $msg = $status == 400 ? "Bad Request" : "Internal Server Error";
+        print STDERR "storage: put failed rc=" . ($prc // "undef") . "\n";
+        Stash::http_simple($cfd, $status, $msg, "", "");
+        return;
+    }
+    Stash::http_simple($cfd, 200, "OK", "ETag: \"$etag\"\r\n", "");
 }
 
-sub handle_get {
-    my ($bucket, $key, $headers) = @_;
-    my $path = "$data_dir/$bucket/$key";
-    
-    unless (-f $path) {
-        return { status => 404, msg => "Not Found" };
+sub do_get {
+    my ($cfd, $bucket, $key, $headers) = @_;
+    my ($size, undef, $etag) = Stash::head($bucket, $key);
+    if (!defined $size) {
+        Stash::http_simple($cfd, 404, "Not Found", "", "");
+        return;
     }
-    
-    my $total = -s $path;
-    my $range = $headers->{'range'};
-    my ($offset, $length) = (0, $total);
+    my $off = 0;
+    my $len = $size;
     my $status = 200;
     my $msg = "OK";
-    my %rh;
-    
-    if ($range && $range =~ /bytes=(\d+)-(\d*)/) {
-        $offset = $1;
-        $length = (length($2) ? $2 - $1 + 1 : $total - $offset);
-        if ($offset < 0 || $length < 0 || $offset + $length > $total) {
-            return { status => 416, msg => "Range Not Satisfiable" };
+    my $extra = "Accept-Ranges: bytes\r\n";
+    $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
+
+    if (defined $headers->{range} && $headers->{range} ne "") {
+        my $range = $headers->{range};
+        if ($range =~ /^bytes=(\d+)-(\d*)$/) {
+            my $start = $1 + 0;
+            my $end = (length $2) ? ($2 + 0) : (($size == 0) ? 0 : $size - 1);
+            if ($size == 0 || $start >= $size || $end < $start || $end >= $size) {
+                Stash::http_simple($cfd, 416, "Range Not Satisfiable",
+                    "Content-Range: bytes */$size\r\n", "");
+                return;
+            }
+            $off = $start;
+            $len = $end - $start + 1;
+            $status = 206;
+            $msg = "Partial Content";
+            $extra = "Content-Range: bytes $start-$end/$size\r\n" . $extra;
+        } else {
+            Stash::http_simple($cfd, 416, "Range Not Satisfiable", "", "");
+            return;
         }
-        $status = 206;
-        $msg = "Partial Content";
-        $rh{"Content-Range"} = "bytes $offset-" . ($offset + $length - 1) . "/$total";
     }
-    
-    open(my $fh, '<', $path) or return { status => 500, msg => "Cannot open file" };
-    seek($fh, $offset, 0);
-    read($fh, my $body, $length);
-    close($fh);
-    
-    return { status => $status, msg => $msg, body => $body, headers => \%rh };
+
+    if (Stash::http_header($cfd, $status, $msg, $len, $extra) != 0) {
+        print STDERR "storage: http_header failed\n";
+        return;
+    }
+    if ($len > 0) {
+        my $grc = Stash::get_sendfile($cfd, $bucket, $key, $off, $len);
+        print STDERR "storage: get_sendfile rc=$grc\n" if $grc != 0;
+    }
 }
 
-sub handle_head {
-    my ($bucket, $key) = @_;
-    my $path = "$data_dir/$bucket/$key";
-    
-    unless (-f $path) {
-        return { status => 404, msg => "Not Found" };
+sub do_head {
+    my ($cfd, $bucket, $key) = @_;
+    my ($size, undef, $etag) = Stash::head($bucket, $key);
+    if (!defined $size) {
+        Stash::http_simple($cfd, 404, "Not Found", "", "");
+        return;
     }
-    my $size = -s $path;
-    return { status => 200, msg => "OK", body => "",
-             headers => { "Content-Length" => $size } };
+    my $extra = "Accept-Ranges: bytes\r\n";
+    $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
+    Stash::http_header($cfd, 200, "OK", $size, $extra);
 }
 
-sub handle_delete {
-    my ($bucket, $key) = @_;
-    my $path = "$data_dir/$bucket/$key";
-    
-    unless (-f $path) {
-        return { status => 404, msg => "Not Found" };
+sub do_delete {
+    my ($cfd, $bucket, $key) = @_;
+    my $drc = Stash::delete_obj($bucket, $key);
+    if ($drc == STASH_ERR_NOTFOUND) {
+        Stash::http_simple($cfd, 404, "Not Found", "", "");
+    } elsif ($drc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } elsif ($drc != STASH_OK) {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    } else {
+        Stash::http_simple($cfd, 204, "No Content", "", "");
     }
-    
-    unlink($path);
-    return { status => 204, msg => "No Content" };
-}
-
-sub handle_list {
-    my ($bucket, $prefix, $headers) = @_;
-    my $bucket_path = "$data_dir/$bucket";
-    
-    unless (-d $bucket_path) {
-        return { status => 404, msg => "Not Found" };
-    }
-    
-    opendir(my $dh, $bucket_path) or return { status => 500, msg => "Cannot read bucket" };
-    my @keys;
-    while (my $entry = readdir($dh)) {
-        next if $entry =~ /^\./;
-        next if $entry =~ /\.tmp\.\d+$/;
-        push @keys, $entry;
-    }
-    closedir($dh);
-    
-    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult>\n";
-    for my $k (@keys) {
-        my $path = "$data_dir/$bucket/$k";
-        my $size = -s $path;
-        my $mtime = (stat($path))[9];
-        # Format mtime as ISO8601 UTC
-        my @gmt = gmtime($mtime);
-        my $mtime_str = sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ",
-            $gmt[5] + 1900, $gmt[4] + 1, $gmt[3],
-            $gmt[2], $gmt[1], $gmt[0]);
-        $xml .= "  <Contents>\n";
-        $xml .= "    <Key>$k</Key>\n";
-        $xml .= "    <Size>$size</Size>\n";
-        $xml .= "    <LastModified>$mtime_str</LastModified>\n";
-        $xml .= "  </Contents>\n";
-    }
-    $xml .= "</ListBucketResult>\n";
-    
-    return { status => 200, msg => "OK", body => $xml, headers => { 'Content-Type' => 'application/xml' } };
 }

@@ -25,11 +25,12 @@ $| = 1;
 # Read config from parent via stdin (imsg format: len:4, type:1, payload)
 my $config = "";
 {
-    my $hdr;
-    read(STDIN, $hdr, 4) == 4 or die "no config header";
+    my $hdr = read_full(4);
+    die "no config header" unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    my $data;
-    read(STDIN, $data, $len) == $len or die "no config payload";
+    die "bad config length" if !defined $len || $len < 1 || $len > 16384;
+    my $data = read_full($len);
+    die "no config payload" unless defined $data;
     # Format: len:4, type:1, payload...
     $config = substr($data, 1);
 }
@@ -45,12 +46,12 @@ print STDERR "log: started\n";
 
 # Main loop - read imsg from stdin, write responses to stdout
 while (1) {
-    my $hdr;
-    last unless read(STDIN, $hdr, 4) == 4;
+    my $hdr = read_full(4);
+    last unless defined $hdr;
     my ($len) = unpack("N", $hdr);
-    last if $len > 16384;
-    my $data;
-    last unless read(STDIN, $data, $len) == $len;
+    last if !defined $len || $len < 1 || $len > 16384;
+    my $data = read_full($len);
+    last unless defined $data;
     
     # Format: len:4, type:1, payload...
     my $type = ord(substr($data, 0, 1));
@@ -63,4 +64,16 @@ while (1) {
     my $out_payload = pack("C a*", 3, $resp);
     my $out = pack("N a*", length($out_payload), $out_payload);
     print STDOUT $out;
+}
+
+sub read_full {
+    my ($n) = @_;
+    my $buf = "";
+    while (length($buf) < $n) {
+        my $chunk;
+        my $got = read(STDIN, $chunk, $n - length($buf));
+        return if !defined $got || $got == 0;
+        $buf .= $chunk;
+    }
+    return $buf;
 }

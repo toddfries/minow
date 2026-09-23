@@ -15,18 +15,32 @@
 
 # objd - Minimal Object Works parent daemon
 # ISC License
+# Forwards control imsg frames and, with SCM_RIGHTS, one client fd.
+# Object bytes are not read here.
 
 use strict;
 use warnings;
-use Socket;
+
+BEGIN {
+    for my $d ("lib", "../lib") {
+        if (-f "$d/Stash.pm") {
+            require lib;
+            lib->import($d);
+            last;
+        }
+    }
+}
+use Stash;
+use Socket qw(AF_UNIX SOCK_STREAM);
 use IO::Handle;
+use Fcntl qw(F_SETFD);
 use POSIX qw(setsid setuid setgid getpwnam);
 
 $| = 1;
+$SIG{PIPE} = "IGNORE";
 
 my $VERSION = "0.1.0";
 
-# Configuration
 my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
 my $USER = $ENV{OBJD_USER} // "todd";
 my $DATA_DIR = $ENV{OBJD_DATA_DIR} // "/var/minow";
@@ -34,143 +48,102 @@ my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
 my $POOL_COUNT = $ENV{OBJD_POOL_COUNT} // 128;
 my $FSYNC_DATA = $ENV{OBJD_FSYNC_DATA} // 1;
 
-# Process tracking
-my %children;  # name -> { pid, sock_rd, sock_wr }
-my @socket_pairs;
+# name -> { pid, sock }
+my %children;
 
-# Signal handling
 $SIG{TERM} = $SIG{INT} = sub { shutdown_all(); exit 0; };
 $SIG{CHLD} = sub { reap_children() };
 $SIG{HUP}  = sub { reload_config() };
 
-# Create pipe pairs for imsg (2 pipes per child = 4 handles)
+# One duplex socketpair per child. stdin and stdout in the child are
+# both this socket, so SCM_RIGHTS can ride with the control frame.
 sub create_socketpair {
-    my ($parent_rd, $child_wr, $child_rd, $parent_wr);
-    pipe($parent_rd, $child_wr) or die "pipe: $!";
-    pipe($child_rd, $parent_wr) or die "pipe: $!";
-    # Pipes are block-buffered. A short CONFIG never reaches the child
-    # unless every end is flushed.
-    $_->autoflush(1) for ($parent_rd, $child_wr, $child_rd, $parent_wr);
-    return ($parent_rd, $child_wr, $child_rd, $parent_wr);
+    socketpair(my $parent, my $child, AF_UNIX, SOCK_STREAM, 0)
+        or die "socketpair: $!";
+    $_->autoflush(1) for ($parent, $child);
+    binmode($parent, ":unix");
+    binmode($child, ":unix");
+    return ($parent, $child);
 }
 
-# Launch a child process
 sub launch_child {
-    my ($name, $script, $parent_rd, $child_wr, $child_rd, $parent_wr) = @_;
-    
+    my ($name, $script, $parent_sock, $child_sock) = @_;
+
     my $pid = fork();
     die "fork: $!" unless defined $pid;
-    
+
     if ($pid == 0) {
-        # Child process: read from child_rd, write to child_wr
-        close $parent_rd;
-        close $parent_wr;
-        open(STDIN, "<&=" . fileno($child_rd)) or die "dup2 stdin: $!";
-        open(STDOUT, ">&=" . fileno($child_wr)) or die "dup2 stdout: $!";
+        open STDIN, "<&", $child_sock or die "dup stdin: $!";
+        open STDOUT, ">&", $child_sock or die "dup stdout: $!";
+        # dup() is specified to clear FD_CLOEXEC; say it again so exec
+        # cannot drop the imsg socket.
+        fcntl(STDIN, F_SETFD, 0) or die "fcntl stdin: $!";
+        fcntl(STDOUT, F_SETFD, 0) or die "fcntl stdout: $!";
+        close $child_sock;
+        close $parent_sock;
+        for my $fd (3 .. 255) {
+            POSIX::close($fd);
+        }
         exec($^X, $script) or die "exec $script: $!";
     }
-    
-    # Parent process: read from parent_rd, write to parent_wr
-    close $child_rd;
-    close $child_wr;
-    $children{$name} = { pid => $pid, sock_rd => $parent_rd, sock_wr => $parent_wr };
-    push @socket_pairs, $parent_rd, $parent_wr;
+
+    close $child_sock;
+    $children{$name} = { pid => $pid, sock => $parent_sock };
     print "Launched $name (pid $pid)\n";
     return $pid;
 }
 
-# imsg protocol: 4-byte length (network order) + 1-byte type + payload
-# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
-# sysread, not read: select() only sees bytes still in the kernel.
-# A buffered read() of the REQUEST also swallows the following BODY,
-# and the parent then waits until some later write wakes it.
-sub read_full {
-    my ($fh, $n) = @_;
-    my $buf = "";
-    while (length($buf) < $n) {
-        my $got = sysread($fh, my $chunk, $n - length($buf));
-        return if !defined $got || $got == 0;
-        $buf .= $chunk;
-    }
-    return $buf;
+sub imsg_send {
+    my ($sock, $type, $data, $fd) = @_;
+    return Stash::imsg_send(fileno($sock), $type, $data // "", $fd // -1);
 }
 
-sub send_imsg {
-    my ($sock_wr, $type, $data) = @_;
-    # [len:4][type:1][payload]. Do not insert a second length; the
-    # children treat the first byte after len as the type.
-    my $payload = pack("C a*", $type, $data // "");
-    my $msg = pack("N a*", length($payload), $payload);
-    my $off = 0;
-    while ($off < length($msg)) {
-        my $n = syswrite($sock_wr, $msg, length($msg) - $off, $off);
-        return if !defined $n || $n == 0;
-        $off += $n;
+sub forward {
+    my ($ch, $type, $data, $fd, $label) = @_;
+    if (!$ch) {
+        print STDERR "objd: no $label process\n";
+        POSIX::close($fd) if defined $fd && $fd >= 0;
+        return;
     }
+    my $rc = imsg_send($ch->{sock}, $type, $data, $fd);
+    if ($rc != 0) {
+        print STDERR "objd: forward to $label failed: $!\n";
+    }
+    POSIX::close($fd) if defined $fd && $fd >= 0;
 }
 
-sub recv_imsg {
-    my ($sock_rd) = @_;
-    my $hdr = read_full($sock_rd, 4);
-    return unless defined $hdr;
-    my ($len) = unpack("N", $hdr);
-    return if !defined $len || $len < 1;
-    if ($len > 16384) {
-        # Drop the frame. Leaving it in the pipe desynchronizes every child.
-        my $left = $len;
-        while ($left > 0) {
-            my $n = $left > 8192 ? 8192 : $left;
-            my $got = sysread($sock_rd, my $junk, $n);
-            return if !defined $got || $got == 0;
-            $left -= $got;
+# Type 4 (BODY) is not a data path. A client fd is forwarded, not bytes.
+sub route_message {
+    my ($src_name, $type, $data, $fd) = @_;
+    $fd = -1 if !defined $fd;
+
+    if ($type == 4) {
+        print STDERR "objd: BODY frame from $src_name rejected\n";
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
+    if ($src_name eq "net" && $type == 2) {
+        my ($method) = split /\0/, $data, 2;
+        if (defined $method && ($method eq "PUT" || $method eq "GET" ||
+            $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST")) {
+            forward($children{storage}, 2, $data, $fd, "storage");
+        } else {
+            forward($children{acl}, 2, $data, -1, "acl");
+            POSIX::close($fd) if $fd >= 0;
         }
         return;
     }
-    my $data = read_full($sock_rd, $len);
-    return unless defined $data;
-    # Format: len:4, type:1, payload...
-    my $type = ord(substr($data, 0, 1));
-    my $payload = substr($data, 1);
-    return ($type, $payload);
-}
-
-# Message routing: parent routes messages between children
-# Children send to parent, parent routes to destination
-# Types: 1=CONFIG, 2=REQUEST, 3=RESPONSE, 4=BODY, 5=SHUTDOWN
-sub route_message {
-    my ($src_name, $type, $data) = @_;
-    
-    if ($src_name eq 'net') {
-        if ($type == 2) {  # REQUEST
-            # Parse the request to determine if it's auth or storage
-            my ($method, $bucket, $key, $content_length, @rest) = split /\0/, $data;
-            if ($method eq 'PUT' || $method eq 'GET' || $method eq 'HEAD' || 
-                $method eq 'DELETE' || $method eq 'LIST') {
-                # Storage request - route to storage
-                send_imsg($children{storage}{sock_wr}, 2, $data);
-            } else {
-                # Auth request - route to acl
-                send_imsg($children{acl}{sock_wr}, 2, $data);
-            }
-        } elsif ($type == 4) {  # BODY
-            # Body data - route to storage
-            send_imsg($children{storage}{sock_wr}, 4, $data);
-        }
-    } elsif ($src_name eq 'acl') {
-        # acl responds to net
-        send_imsg($children{net}{sock_wr}, 3, $data);
-    } elsif ($src_name eq 'storage') {
-        if ($type == 3) {  # RESPONSE
-            # Storage response - route back to net
-            send_imsg($children{net}{sock_wr}, 3, $data);
-        } elsif ($type == 4) {
-            # Body data from storage (if any)
-            send_imsg($children{net}{sock_wr}, 4, $data);
-        }
+    if ($src_name eq "acl" && $type == 3) {
+        forward($children{net}, 3, $data, -1, "net");
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
+    # storage writes HTTP on the client fd. It does not send the object back.
+    if ($fd >= 0) {
+        POSIX::close($fd);
     }
 }
 
-# Reap dead children
 sub reap_children {
     while ((my $pid = waitpid(-1, POSIX::WNOHANG)) > 0) {
         for my $name (keys %children) {
@@ -183,11 +156,10 @@ sub reap_children {
     }
 }
 
-# Shutdown all children
 sub shutdown_all {
     print "Shutting down...\n";
     for my $name (keys %children) {
-        send_imsg($children{$name}{sock_wr}, 5, "");  # SHUTDOWN
+        imsg_send($children{$name}{sock}, 5, "", -1);
         kill TERM => $children{$name}{pid};
     }
     sleep 1;
@@ -196,16 +168,6 @@ sub shutdown_all {
     }
 }
 
-# Reload config (SIGHUP)
-sub reload_config {
-    print "Reloading config...\n";
-    my $config = build_config();
-    for my $name (keys %children) {
-        send_imsg($children{$name}{sock_wr}, 1, $config);
-    }
-}
-
-# Build config payload
 sub build_config {
     return join("\0",
         "data_dir=$DATA_DIR",
@@ -217,7 +179,14 @@ sub build_config {
     );
 }
 
-# Drop privileges
+sub reload_config {
+    print "Reloading config...\n";
+    my $config = build_config();
+    for my $name (keys %children) {
+        imsg_send($children{$name}{sock}, 1, $config, -1);
+    }
+}
+
 sub drop_privs {
     my ($user) = @_;
     my @pw = getpwnam($user) or die "User $user not found";
@@ -227,26 +196,22 @@ sub drop_privs {
     print "Dropped privileges to $user\n";
 }
 
-# Main
 print "objd $VERSION starting\n";
 print "Listen: $LISTEN_ADDR\n";
 print "User: $USER\n";
 print "Data dir: $DATA_DIR\n";
 
-# Create socket pairs for each child (4 handles each)
-my ($net_pr, $net_cw, $net_cr, $net_pw) = create_socketpair();
-my ($acl_pr, $acl_cw, $acl_cr, $acl_pw) = create_socketpair();
-my ($sto_pr, $sto_cw, $sto_cr, $sto_pw) = create_socketpair();
-my ($log_pr, $log_cw, $log_cr, $log_pw) = create_socketpair();
+my ($net_p, $net_c) = create_socketpair();
+my ($acl_p, $acl_c) = create_socketpair();
+my ($sto_p, $sto_c) = create_socketpair();
+my ($log_p, $log_c) = create_socketpair();
 
-# Launch children BEFORE daemonizing (so they inherit pipes)
 $ENV{OBJD_CHILD} = 1;
-launch_child("net", "net/net.pl", $net_pr, $net_cw, $net_cr, $net_pw);
-launch_child("acl", "acl/acl.pl", $acl_pr, $acl_cw, $acl_cr, $acl_pw);
-launch_child("storage", "storage/storage.pl", $sto_pr, $sto_cw, $sto_cr, $sto_pw);
-launch_child("log", "log/log.pl", $log_pr, $log_cw, $log_cr, $log_pw);
+launch_child("net", "net/net.pl", $net_p, $net_c);
+launch_child("acl", "acl/acl.pl", $acl_p, $acl_c);
+launch_child("storage", "storage/storage.pl", $sto_p, $sto_c);
+launch_child("log", "log/log.pl", $log_p, $log_c);
 
-# Daemonize AFTER launching children
 if (!($ENV{OBJD_FOREGROUND} // 0)) {
     fork && exit;
     setsid();
@@ -257,39 +222,41 @@ if (!($ENV{OBJD_FOREGROUND} // 0)) {
     open STDERR, ">", "/dev/null";
 }
 
-# Drop privileges
 drop_privs($USER);
 
-# Send config to children (write to parent_wr handles)
 my $config = build_config();
-send_imsg($net_pw, 1, $config);
-send_imsg($acl_pw, 1, $config);
-send_imsg($sto_pw, 1, $config);
-send_imsg($log_pw, 1, $config);
+for my $name (keys %children) {
+    my $rc = imsg_send($children{$name}{sock}, 1, $config, -1);
+    die "config to $name failed: $!\n" if $rc != 0;
+}
 
-# Main loop - handle admin commands and route messages between children
 print "objd running (pid $$)\n";
 while (1) {
-    # Check for messages from children
-    my $rin = "";
-    vec($rin, fileno($_), 1) = 1 for map { $_->{sock_rd} } values %children;
-    
-    my $timeout = 1;
-    my $nfound = select($rin, undef, undef, $timeout);
-    
-    if ($nfound > 0) {
-        for my $name (keys %children) {
-            my $sock = $children{$name}{sock_rd};
-            if (vec($rin, fileno($sock), 1)) {
-                my ($type, $payload) = recv_imsg($sock);
-                if (defined $type) {
-                    print STDERR "objd: got message type=$type from $name\n";
-                    route_message($name, $type, $payload);
-                }
-            }
-        }
-    }
-    
     reap_children();
-    sleep 1 unless $nfound > 0;
+    my @names = keys %children;
+    my $rin = "";
+    for my $name (@names) {
+        vec($rin, fileno($children{$name}{sock}), 1) = 1;
+    }
+    my $nfound = select($rin, undef, undef, 1);
+    if (!defined $nfound) {
+        next if $!{EINTR};
+        die "select: $!";
+    }
+    next if $nfound == 0;
+
+    for my $name (@names) {
+        my $ch = $children{$name};
+        next unless $ch;
+        my $sock = $ch->{sock};
+        next unless vec($rin, fileno($sock), 1);
+        my ($type, $payload, $fd) = Stash::imsg_recv(fileno($sock));
+        if (!defined $type || $type < 0) {
+            print STDERR "objd: $name closed\n";
+            POSIX::close($fd) if defined $fd && $fd >= 0;
+            delete $children{$name};
+            next;
+        }
+        route_message($name, $type, $payload // "", $fd);
+    }
 }

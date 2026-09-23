@@ -24,8 +24,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <sys/uio.h>
 #include <errno.h>
+#include <sys/socket.h>
 
 /* Global buffer pool (set by stash_init) */
 static struct stash_bufpool *g_bufpool = NULL;
@@ -66,30 +66,66 @@ int stash_pread_full(int fd, void *buf, size_t count, off_t offset) {
     return 0;
 }
 
-/* sendfile is not available on OpenBSD; use read/write loop with buffer pool */
+/* Sequential write. send() so a socket gets MSG_NOSIGNAL; fall back for files. */
+int stash_write_full(int fd, const void *buf, size_t count) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t left = count;
+
+    while (left > 0) {
+        ssize_t n = send(fd, p, left, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK)
+            n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += n;
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+struct stash_buf *stash_buf_acquire(void) {
+    return stash_bufpool_get(g_bufpool);
+}
+
+void stash_buf_release(struct stash_buf *buf) {
+    stash_bufpool_put(g_bufpool, buf);
+}
+
+/* OpenBSD has no sendfile(2). pread the object, write the socket in order.
+ * pwrite(out_fd, ..., file_offset) is wrong: a socket is not a file. */
 int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count) {
-    struct stash_buf *buf = stash_bufpool_get(g_bufpool);
-    if (!buf) return -1;
-    
+    struct stash_buf *buf;
     off_t pos = offset;
     size_t remaining = count;
     int ret = 0;
-    
+
+    if (count == 0) return 0;
+    buf = stash_bufpool_get(g_bufpool);
+    if (!buf) return -1;
+
     while (remaining > 0) {
         size_t chunk = remaining < buf->cap ? remaining : buf->cap;
         ssize_t n = pread(in_fd, buf->data, chunk, pos);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
             ret = -1;
             break;
         }
-        if (stash_pwrite_full(out_fd, buf->data, n, pos) != 0) {
+        if (n == 0) {
+            ret = -1;
+            break;
+        }
+        if (stash_write_full(out_fd, buf->data, (size_t)n) != 0) {
             ret = -1;
             break;
         }
         pos += n;
-        remaining -= n;
+        remaining -= (size_t)n;
     }
-    
+
     stash_bufpool_put(g_bufpool, buf);
     return ret;
 }

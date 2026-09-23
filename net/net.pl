@@ -13,58 +13,56 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-# net.pl - HTTP/S3 handling for objd (standalone, handles auth+storage)
+# net.pl - HTTP/S3 header parse and routing for objd
 # ISC License
+# Headers only. The client fd is passed to storage, which reads the body.
 
 use strict;
 use warnings;
+
+BEGIN {
+    for my $d ("lib", "../lib") {
+        if (-f "$d/Stash.pm") {
+            require lib;
+            lib->import($d);
+            last;
+        }
+    }
+}
+use Stash;
 use IO::Socket::INET;
 use IO::Select;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(setuid setgid getpwnam);
 
 $| = 1;
+$SIG{PIPE} = "IGNORE";
 
 my $VERSION = "0.1.0";
 
-# One disk path: storage.pl. This process only speaks HTTP and imsg.
 die "net: must be started by objd\n" unless $ENV{OBJD_CHILD};
 
-# Type byte plus body must fit in one imsg. Larger objects are refused
-# until storage reads them itself. Do not raise this and keep the body in Perl.
-use constant IMSG_BODY_MAX => 16383;
+binmode(STDIN, ":unix");
+binmode(STDOUT, ":unix");
 
-# Read config from parent via stdin.
-# Frame: [len:4][type:1][payload]. A bare payload (no type byte) is
-# accepted so a hand-fed config still parses.
 my $config = "";
 {
-    my $hdr = read_full(\*STDIN, 4);
-    die "no config header" unless defined $hdr;
-    my ($len) = unpack("N", $hdr);
-    die "bad config length" if !defined $len || $len > 16384 || $len < 1;
-    my $data = read_full(\*STDIN, $len);
-    die "no config payload" unless defined $data;
-    if (length($data) >= 1 && ord(substr($data, 0, 1)) == 1) {
-        $config = substr($data, 1);
-    } else {
-        $config = $data;
-    }
+    my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
+    die "net: no config\n" if !defined $type || $type != 1;
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    $config = $payload // "";
 }
-my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
+my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
-# Drop privileges
 my $user = $cfg{user} // "todd";
 my @pw = getpwnam($user) or die "User $user not found";
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
-# Credentials
 my %credentials = (
     'minow' => 'change-me',
 );
 
-# Setup listening socket
 my $listen_addr = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
 my ($host, $port) = split /:/, $listen_addr;
 
@@ -80,159 +78,172 @@ my $server = IO::Socket::INET->new(
 $server->sockopt(TCP_NODELAY, 1);
 print STDERR "net: listening on $listen_addr\n";
 
-
-
 $SIG{TERM} = $SIG{INT} = sub {
     print STDERR "net: shutting down\n";
     $server->close() if $server;
     exit 0;
 };
 
-my $sel = IO::Select->new($server);
-my %clients;
-# FIFO: storage handles one request at a time and replies in order.
-my @pending_clients;
-my $under_parent = $ENV{OBJD_CHILD} ? 1 : 0;
-$sel->add(\*STDIN) if $under_parent;
+my $sel = IO::Select->new($server, \*STDIN);
 
-# Main loop
 while (1) {
     my @ready = $sel->can_read(1);
     for my $fh (@ready) {
-        if ($fh == $server) {
+        if (fileno($fh) == fileno($server)) {
             my $client = $server->accept();
+            next unless $client;
             $client->sockopt(TCP_NODELAY, 1);
             $sel->add($client);
-            $clients{fileno($client)} = { buf => "", sock => $client };
+        } elsif (fileno($fh) == fileno(STDIN)) {
+            drain_parent();
         } else {
-            if (fileno($fh) == fileno(STDIN)) {
-                # RESPONSE from storage, via the parent.
-                # payload: status \0 msg \0 header-lines \0 body
-                my ($type, $payload) = recv_imsg(\*STDIN);
-                if (defined $type && $type == 3) {
-                    my $c = shift @pending_clients;
-                    if ($c) {
-                        my ($status, $msg, $htext, $body) = split /\0/, $payload, 4;
-                        my %rh;
-                        for my $line (split /\n/, $htext // "") {
-                            if ($line =~ /^([^:]+):\s*(.*)$/) {
-                                $rh{$1} = $2;
-                            }
-                        }
-                        send_response($c, $status // 500, $msg // "Error",
-                                      $body // "", \%rh);
-                    }
-                }
+            my $hdr = Stash::read_headers(fileno($fh));
+            if (!defined $hdr) {
+                finish_client($sel, $fh);
                 next;
             }
-            my $fn = fileno($fh);
-            my $c = $clients{$fn};
-            my $data;
-            my $n = sysread($fh, $data, 8192);
-            if (!defined $n || $n == 0) {
-                $sel->remove($fh);
-                delete $clients{$fn};
-                next;
-            }
-            $c->{buf} .= $data;
-            
-            # Try to parse HTTP request
-            while ($c->{buf} =~ s/^(.*?\r\n\r\n)//s) {
-                my $req = $1;
-                handle_request($c, $req);
-            }
+            handle_request($sel, $fh, $hdr);
         }
     }
 }
 
+sub drain_parent {
+    my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    if (!defined $type || $type < 0 || $type == 5) {
+        print STDERR "net: parent closed\n";
+        exit 0;
+    }
+    if ($type == 4) {
+        print STDERR "net: BODY frame rejected\n";
+    }
+    # RESPONSE (type 3) is unused: storage owns the client socket.
+}
+
 sub handle_request {
-    my ($c, $req) = @_;
-    
-    # Parse request line
-    my ($method, $path, $version) = $req =~ /^(\S+) (\S+) HTTP\/(\d\.\d)/;
-    return bad_request($c) unless $method && $path && $version;
-    
-    # Parse headers. Values do not keep the trailing CR.
-    my %headers;
-    while ($req =~ /^([^:\r\n]+):\s*([^\r\n]*)/gm) {
-        $headers{lc($1)} = $2;
+    my ($sel, $sock, $hdr) = @_;
+
+    my ($method, $target, $headers) = parse_request($hdr);
+    if (!$method) {
+        send_error($sock, 400, "Bad Request");
+        finish_client($sel, $sock);
+        return;
     }
-    
-    my $content_length = 0;
-    if (exists $headers{'content-length'}) {
-        return fail_close($c, 400, "Bad Request")
-            unless $headers{'content-length'} =~ /^\d+$/;
-        $content_length = 0 + $headers{'content-length'};
+
+    my ($path, $query) = split /\?/, $target, 2;
+    $query //= "";
+
+    if ($path eq "/") {
+        send_error($sock, 501, "Not Implemented");
+        finish_client($sel, $sock);
+        return;
     }
-    if ($content_length > IMSG_BODY_MAX) {
-        return fail_close($c, 413, "Payload Too Large");
+    if ($path !~ m{^/([^/]+)(?:/(.*))?$}) {
+        send_error($sock, 400, "Bad Request");
+        finish_client($sel, $sock);
+        return;
     }
-    
-    # Read body if Content-Length or chunked
-    my $is_chunked = ($headers{'transfer-encoding'} // '') =~ /chunked/i;
-    my $body = "";
-    
-    if ($is_chunked) {
-        # Simple chunked decoder
-        while ($c->{buf} =~ s/^([0-9a-fA-F]+)\r\n//) {
-            my $chunk_len = hex($1);
-            last if $chunk_len == 0;
-            while (length($c->{buf}) < $chunk_len) {
-                my $n = sysread($c->{sock}, my $more, 8192);
-                last unless defined $n && $n > 0;
-                $c->{buf} .= $more;
-            }
-            last if length($c->{buf}) < $chunk_len;
-            return fail_close($c, 413, "Payload Too Large")
-                if length($body) + $chunk_len > IMSG_BODY_MAX;
-            $body .= substr($c->{buf}, 0, $chunk_len, "");
-            $c->{buf} =~ s/^\r\n//;
-        }
-    } elsif ($content_length > 0) {
-        if (length($c->{buf}) >= $content_length) {
-            $body = substr($c->{buf}, 0, $content_length, "");
+    my ($bucket, $key) = ($1, $2 // "");
+    $bucket = url_decode($bucket);
+    $key = url_decode($key);
+
+    my $allowed = check_auth($headers, $method, $bucket, $key, "");
+    if (!$allowed) {
+        send_error($sock, 403, "Forbidden");
+        finish_client($sel, $sock);
+        return;
+    }
+
+    if (($headers->{"transfer-encoding"} // "") =~ /chunked/i) {
+        send_error($sock, 400, "Bad Request");
+        finish_client($sel, $sock);
+        return;
+    }
+
+    my $prefix = query_param($query, "prefix");
+    my $op = $method;
+    my $clen = "0";
+    if ($key eq "") {
+        if ($method eq "GET") {
+            $op = "LIST";
+            $key = $prefix if defined $prefix && $prefix ne "";
         } else {
-            while (length($c->{buf}) < $content_length) {
-                my $n = sysread($c->{sock}, my $more, 8192);
-                last unless defined $n && $n > 0;
-                $c->{buf} .= $more;
-            }
-            if (length($c->{buf}) >= $content_length) {
-                $body = substr($c->{buf}, 0, $content_length, "");
-            } else {
-                return bad_request($c);
-            }
+            send_error($sock, 404, "Not Found");
+            finish_client($sel, $sock);
+            return;
         }
     }
-    
-    # Route S3 requests
-    print STDERR "Routing: method=$method path=$path\n";
-    if ($path =~ m{^/([^/]+)/(.*)$}) {
-        my ($bucket, $key) = ($1, $2);
-        $key =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;  # URL decode
-        
-        print STDERR "Routing: bucket=$bucket key='$key'\n";
-
-        my $allowed = check_auth(\%headers, $method, $bucket, $key, $body);
-        unless ($allowed) {
-            return send_response($c, 403, "Forbidden", "");
+    if ($method eq "PUT") {
+        my $n = $headers->{"content-length"};
+        if (!defined $n || $n !~ /^\d+$/) {
+            send_error($sock, 411, "Length Required");
+            finish_client($sel, $sock);
+            return;
         }
-
-        my $op = ($key eq '') ? 'LIST' : $method;
-        my $result = forward_to_storage($op, $bucket, $key, \%headers, $body,
-                                        $key eq '' ? 0 : $content_length);
-        complete_or_queue($c, $result);
-    } elsif ($path eq "/") {
-        # List buckets - not implemented yet
-        send_response($c, 501, "Not Implemented", "");
-    } else {
-        bad_request($c);
+        $clen = $n;
+        if (($headers->{expect} // "") =~ /100-continue/i) {
+            write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
+        }
     }
+
+    my $payload = join("\0", $op, $bucket, $key, $clen,
+        map { "$_=" . $headers->{$_} } sort keys %$headers);
+    if (length($payload) > 16000) {
+        send_error($sock, 431, "Request Header Fields Too Large");
+        finish_client($sel, $sock);
+        return;
+    }
+
+    print STDERR "net: $op bucket=$bucket key=$key clen=$clen\n";
+    my $rc = Stash::imsg_send(fileno(STDOUT), 2, $payload, fileno($sock));
+    if ($rc != 0) {
+        print STDERR "net: imsg_send: $!\n";
+        send_error($sock, 500, "Internal Server Error");
+    }
+    # storage owns the client fd from here. Drop our copy.
+    finish_client($sel, $sock);
+}
+
+sub parse_request {
+    my ($hdr) = @_;
+    return unless $hdr =~ /\A([A-Z]+) (\S+) HTTP\/(\d+\.\d)\r\n/s;
+    my ($method, $target) = ($1, $2);
+    my $rest = $hdr;
+    $rest =~ s/\A[^\r\n]*\r\n//;
+    $rest =~ s/\r\n\r\n\z//;
+    my %headers;
+    for my $line (split /\r\n/, $rest, -1) {
+        next if $line eq "";
+        if ($line =~ /^([^:\s]+):\s*(.*)$/) {
+            $headers{lc($1)} = $2;
+        }
+    }
+    return ($method, $target, \%headers);
+}
+
+sub query_param {
+    my ($query, $want) = @_;
+    return "" if !defined $query || $query eq "";
+    for my $pair (split /&/, $query) {
+        my ($k, $v) = split /=/, $pair, 2;
+        next unless defined $k;
+        $v //= "";
+        $k = url_decode($k);
+        $v = url_decode($v);
+        return $v if $k eq $want;
+    }
+    return "";
+}
+
+sub url_decode {
+    my ($s) = @_;
+    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+    return $s;
 }
 
 sub check_auth {
     my ($headers) = @_;
-    
+
     if (my $auth = $headers->{'authorization'}) {
         if ($auth =~ /^AWS4-HMAC-SHA256\s+Credential=([^\/]+)\//) {
             my $access_key = $1;
@@ -242,122 +253,29 @@ sub check_auth {
     return 0;
 }
 
-# Forward storage request to parent (which routes to storage child)
-sub forward_to_storage {
-    my ($method, $bucket, $key, $headers, $body, $content_length) = @_;
-
-    my $payload = join("\0", $method, $bucket // "", $key // "",
-                       $content_length // 0,
-                       map { "$_=" . ($headers->{$_} // "") } keys %$headers,
-                       "");
-    print STDERR "forward_to_storage: sending REQUEST method=$method bucket=$bucket key=$key cl=$content_length\n";
-    send_imsg(\*STDOUT, 2, $payload);
-
-    if ($body && length($body) > 0) {
-        print STDERR "forward_to_storage: sending BODY len=" . length($body) . "\n";
-        send_imsg(\*STDOUT, 4, $body);
-    }
-    return { status => 0, msg => "pending", body => "", headers => {} };
-}
-
-sub send_response {
-    my ($c, $status, $msg, $body, $headers) = @_;
-    $body //= "";
-    $headers //= {};
-    # HEAD carries the object size in Content-Length and an empty body.
-    my $clen = length($body);
-    if (exists $headers->{"Content-Length"}) {
-        $clen = delete $headers->{"Content-Length"};
-    }
-    
-    my $resp = "HTTP/1.1 $status $msg\r\n";
-    $resp .= "Content-Length: $clen\r\n";
-    $resp .= "Connection: keep-alive\r\n";
-    for my $h (keys %$headers) {
-        $resp .= "$h: $headers->{$h}\r\n";
-    }
-    $resp .= "\r\n";
-    $resp .= $body;
-    
-    print STDERR "send_response: status=$status, body_len=" . length($body) . ", resp_len=" . length($resp) . "\n";
-    print STDERR "send_response: sock=" . fileno($c->{sock}) . "\n";
-    print STDERR "send_response: sock defined=" . (defined $c->{sock} ? "yes" : "no") . "\n";
-    my $written = syswrite($c->{sock}, $resp);
-    print STDERR "send_response: syswrite returned " . ($written // "undef") . " bytes\n";
-    unless (defined $written) {
-        print STDERR "send_response: syswrite failed: $!\n";
-    }
-    if (defined $written && $written != length($resp)) {
-        print STDERR "send_response: partial write ($written of " . length($resp) . ")\n";
-    }
-    if (!defined $written) {
-        print STDERR "send_response: syswrite failed: $!\n";
-    }
-}
-
-sub fail_close {
-    my ($c, $status, $msg) = @_;
-    my $fn = fileno($c->{sock});
-    send_response($c, $status, $msg, "");
-    $sel->remove($c->{sock});
-    delete $clients{$fn} if defined $fn;
-    $c->{sock}->close();
-}
-
-sub bad_request {
-    my ($c) = @_;
-    fail_close($c, 400, "Bad Request");
-}
-
-# Queue a client until storage replies, or answer immediately.
-sub complete_or_queue {
-    my ($c, $result) = @_;
-    if ($under_parent && ($result->{status} // -1) == 0
-        && ($result->{msg} // "") eq "pending") {
-        push @pending_clients, $c;
-        return;
-    }
-    send_response($c, $result->{status}, $result->{msg},
-                  $result->{body} // "", $result->{headers});
-}
-
-# imsg helpers (length-prefixed with type byte)
-# Format: [len:4][type:1][payload...]
-# sysread/syswrite so select() is not blind to bytes sitting in a
-# PerlIO buffer.
-sub read_full {
-    my ($fh, $n) = @_;
-    my $buf = "";
-    while (length($buf) < $n) {
-        my $got = sysread($fh, my $chunk, $n - length($buf));
-        return if !defined $got || $got == 0;
-        $buf .= $chunk;
-    }
-    return $buf;
-}
-
-sub send_imsg {
-    my ($sock, $type, $data) = @_;
-    my $payload = pack("C a*", $type, $data // "");
-    my $msg = pack("N a*", length($payload), $payload);
+sub write_all {
+    my ($sock, $buf) = @_;
     my $off = 0;
-    while ($off < length($msg)) {
-        my $n = syswrite($sock, $msg, length($msg) - $off, $off);
-        return if !defined $n || $n == 0;
+    while ($off < length($buf)) {
+        my $n = syswrite($sock, $buf, length($buf) - $off, $off);
+        if (!defined $n) {
+            next if $!{EINTR};
+            return 0;
+        }
+        return 0 if $n == 0;
         $off += $n;
     }
+    return 1;
 }
 
-# Returns (type, payload). Empty list on EOF or a short read.
-sub recv_imsg {
-    my ($sock) = @_;
-    my $hdr = read_full($sock, 4);
-    return unless defined $hdr;
-    my ($len) = unpack("N", $hdr);
-    return if !defined $len || $len > 16384 || $len < 1;
-    my $data = read_full($sock, $len);
-    return unless defined $data;
-    return (ord(substr($data, 0, 1)), substr($data, 1));
+sub send_error {
+    my ($sock, $status, $msg) = @_;
+    my $resp = "HTTP/1.1 $status $msg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    write_all($sock, $resp);
 }
 
-# Simple md5 for ETag
+sub finish_client {
+    my ($sel, $sock) = @_;
+    $sel->remove($sock) if $sel->exists($sock);
+    close $sock;
+}
