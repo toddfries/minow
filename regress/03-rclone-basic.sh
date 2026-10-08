@@ -22,6 +22,9 @@ echo "=== Testing rclone basic operations ==="
 
 cd /home/todd/git/sw/minow
 
+rm -rf /tmp/minow_test /tmp/testdata /tmp/hello.out
+mkdir -p /tmp/minow_test
+
 # Start objd in background
 OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19001 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
 OBJD_PID=$!
@@ -54,8 +57,9 @@ rclone --config /tmp/rclone.conf mkdir minow:regress
 # Test rclone copy
 rclone --config /tmp/rclone.conf copy /tmp/testdata/hello.txt minow:regress/
 
-# Test rclone copy back
-rclone --config /tmp/rclone.conf copy minow:regress/hello.txt /tmp/hello.out
+# Test rclone copy back. copyto names the file; copy would make a directory.
+rm -rf /tmp/hello.out
+rclone --config /tmp/rclone.conf copyto minow:regress/hello.txt /tmp/hello.out
 
 # Verify content
 cmp /tmp/testdata/hello.txt /tmp/hello.out

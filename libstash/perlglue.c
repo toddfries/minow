@@ -141,8 +141,10 @@ static XS(xs_put)
 	unsigned long long sz;
 	int rc;
 
-	if (items != 4)
-		croak("Usage: Stash::put(bucket, key, fd, size)");
+	const char *ph = NULL;
+
+	if (items < 4 || items > 5)
+		croak("Usage: Stash::put(bucket, key, fd, size, payload_hash=)");
 	size_s = SvPV_nolen(ST(3));
 	errno = 0;
 	sz = strtoull(size_s, &end, 10);
@@ -156,8 +158,10 @@ static XS(xs_put)
 	memset(&meta, 0, sizeof(meta));
 	meta.size = (uint64_t)sz;
 	meta.mtime = (uint64_t)time(NULL);
+	if (items >= 5 && SvOK(ST(4)) && SvCUR(ST(4)) > 0)
+		ph = SvPV_nolen(ST(4));
 	rc = stash_put_fd(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)), (int)SvIV(ST(2)),
-	    &meta);
+	    &meta, ph);
 	if (rc == STASH_OK && meta.etag_len == 16)
 		hex16(meta.etag, hex);
 	else if (rc == STASH_OK)
@@ -252,13 +256,116 @@ static XS(xs_http_list)
 {
 	dXSARGS;
 	const char *prefix = "";
+	const char *delim = "";
+	const char *token = "";
+	int max_keys = 1000;
 	int rc;
 
 	if (items < 2)
-		croak("Usage: Stash::http_list(fd, bucket, prefix)");
+		croak("Usage: Stash::http_list(fd, bucket, prefix, delim, max, token)");
 	if (items >= 3 && SvOK(ST(2)))
 		prefix = SvPV_nolen(ST(2));
-	rc = stash_http_list((int)SvIV(ST(0)), SvPV_nolen(ST(1)), prefix);
+	if (items >= 4 && SvOK(ST(3)))
+		delim = SvPV_nolen(ST(3));
+	if (items >= 5 && SvOK(ST(4)))
+		max_keys = (int)SvIV(ST(4));
+	if (items >= 6 && SvOK(ST(5)))
+		token = SvPV_nolen(ST(5));
+	rc = stash_http_list((int)SvIV(ST(0)), SvPV_nolen(ST(1)), prefix,
+	    delim, max_keys, token);
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_mpu_init)
+{
+	dXSARGS;
+	char *id = NULL;
+	int rc;
+
+	if (items != 2)
+		croak("Usage: Stash::mpu_init(bucket, key)");
+	rc = stash_multipart_init(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)), &id);
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSViv(rc));
+	ST(1) = sv_2mortal(newSVpv(id ? id : "", 0));
+	free(id);
+	XSRETURN(2);
+}
+
+static XS(xs_mpu_part)
+{
+	dXSARGS;
+	struct stash_meta meta;
+	int rc;
+
+	if (items != 6)
+		croak("Usage: Stash::mpu_part(bucket, key, upload, part, fd, size)");
+	memset(&meta, 0, sizeof(meta));
+	meta.size = (uint64_t)strtoull(SvPV_nolen(ST(5)), NULL, 10);
+	rc = stash_multipart_put_part(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta);
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_mpu_complete)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 5)
+		croak("Usage: Stash::mpu_complete(bucket, key, upload, fd, size)");
+	rc = stash_multipart_complete_fd(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)),
+	    (size_t)strtoull(SvPV_nolen(ST(4)), NULL, 10));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_mpu_abort)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 3)
+		croak("Usage: Stash::mpu_abort(bucket, key, upload)");
+	rc = stash_multipart_abort(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_mkbucket)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 1)
+		croak("Usage: Stash::mkbucket(bucket)");
+	rc = stash_mkbucket(SvPV_nolen(ST(0)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_pledge)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 1)
+		croak("Usage: Stash::pledge(promises)");
+	rc = stash_pledge(SvPV_nolen(ST(0)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_unveil)
+{
+	dXSARGS;
+	const char *path = NULL;
+	const char *perms = NULL;
+	int rc;
+
+	if (items >= 1 && SvOK(ST(0)))
+		path = SvPV_nolen(ST(0));
+	if (items >= 2 && SvOK(ST(1)))
+		perms = SvPV_nolen(ST(1));
+	rc = stash_unveil(path, perms);
 	XSRETURN_IV(rc);
 }
 
@@ -293,6 +400,13 @@ XS(boot_Stash)
 	newXS("Stash::http_header", xs_http_header, __FILE__);
 	newXS("Stash::http_simple", xs_http_simple, __FILE__);
 	newXS("Stash::http_list", xs_http_list, __FILE__);
+	newXS("Stash::mkbucket", xs_mkbucket, __FILE__);
+	newXS("Stash::mpu_init", xs_mpu_init, __FILE__);
+	newXS("Stash::mpu_part", xs_mpu_part, __FILE__);
+	newXS("Stash::mpu_complete", xs_mpu_complete, __FILE__);
+	newXS("Stash::mpu_abort", xs_mpu_abort, __FILE__);
 	newXS("Stash::write_full", xs_write_full, __FILE__);
+	newXS("Stash::pledge", xs_pledge, __FILE__);
+	newXS("Stash::unveil", xs_unveil, __FILE__);
 	XSRETURN_YES;
 }

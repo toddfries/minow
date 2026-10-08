@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <libgen.h>
 #include <openssl/md5.h>
+#include <openssl/sha.h>
 
 /* Internal: build paths */
 static int stash_bucket_path(char *buf, size_t buf_len, const char *data_dir,
@@ -55,6 +56,29 @@ static int stash_multipart_path(char *buf, size_t buf_len, const char *data_dir,
 /* Global config. data_dir is owned; cfg->data_dir may be ephemeral. */
 static struct stash_config g_cfg = {0};
 static char *g_data_dir_own;
+static char *g_disk[2];
+static int g_ndisks;
+
+static int
+disk_index(const char *key)
+{
+    unsigned h = 2166136261u;
+    const unsigned char *p;
+
+    if (g_ndisks < 2 || key == NULL)
+        return 0;
+    for (p = (const unsigned char *)key; *p; p++)
+        h = (h ^ *p) * 16777619u;
+    return (int)(h % (unsigned)g_ndisks);
+}
+
+static const char *
+disk_of(int i)
+{
+    if (i < 0 || i >= g_ndisks || g_disk[i] == NULL)
+        return g_cfg.data_dir;
+    return g_disk[i];
+}
 
 static int
 component_ok(const char *s)
@@ -112,9 +136,83 @@ make_obj_path(char *buf, size_t buflen, const char *bucket, const char *key)
 
     if (g_cfg.data_dir == NULL || !bucket_ok(bucket) || !key_ok(key))
         return -1;
-    n = snprintf(buf, buflen, "%s/%s/%s", g_cfg.data_dir, bucket, key);
+    n = snprintf(buf, buflen, "%s/%s/%s", disk_of(disk_index(key)), bucket, key);
     if (n < 0 || (size_t)n >= buflen)
         return -1;
+    return 0;
+}
+
+static int mkdir_parents(const char *file_path);
+
+static int
+find_obj_path(char *buf, size_t buflen, const char *bucket, const char *key)
+{
+    int nd = g_ndisks > 0 ? g_ndisks : 1;
+    int primary = disk_index(key);
+    int i;
+
+    if (g_cfg.data_dir == NULL || !bucket_ok(bucket) || !key_ok(key))
+        return -1;
+    for (i = 0; i < nd; i++) {
+        struct stat st;
+        int d = (primary + i) % nd;
+        int n = snprintf(buf, buflen, "%s/%s/%s", disk_of(d), bucket, key);
+        if (n < 0 || (size_t)n >= buflen)
+            return -1;
+        if (lstat(buf, &st) == 0 && S_ISREG(st.st_mode))
+            return 0;
+    }
+    return -1;
+}
+
+static int
+copy_file(const char *src, const char *dst)
+{
+    int in, out;
+    struct stash_buf *b;
+    off_t off = 0;
+
+    if (mkdir_parents(dst) != 0)
+        return -1;
+    in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0)
+        return -1;
+    out = open(dst, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    b = stash_buf_acquire();
+    if (b == NULL) {
+        close(in);
+        close(out);
+        return -1;
+    }
+    for (;;) {
+        ssize_t n = read(in, b->data, b->cap);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            stash_buf_release(b);
+            close(in);
+            close(out);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        if (stash_pwrite_full(out, b->data, (size_t)n, off) != 0) {
+            stash_buf_release(b);
+            close(in);
+            close(out);
+            return -1;
+        }
+        off += n;
+    }
+    stash_buf_release(b);
+    if (g_cfg.fsync_data)
+        fsync(out);
+    close(in);
+    close(out);
     return 0;
 }
 
@@ -139,8 +237,11 @@ mkdir_parents(const char *file_path)
         if (*p != '/')
             continue;
         *p = '\0';
-        if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
-            return -1;
+        if (mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+            /* unveil hides parents such as /tmp. Keep walking. */
+            if (errno != ENOENT && errno != EACCES && errno != EPERM)
+                return -1;
+        }
         *p = '/';
     }
     if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
@@ -192,27 +293,85 @@ int stash_init(const struct stash_config *cfg) {
     if (owned == NULL)
         return STASH_ERR_NOMEM;
     free(g_data_dir_own);
+    free(g_disk[0]);
+    free(g_disk[1]);
+    g_disk[0] = g_disk[1] = NULL;
+    g_ndisks = 0;
     g_data_dir_own = owned;
     g_cfg = *cfg;
     g_cfg.data_dir = g_data_dir_own;
 
+    {
+        char *colon = strchr(owned, ':');
+        if (colon != NULL && colon != owned && colon[1] != '\0') {
+            *colon = '\0';
+            g_disk[0] = strdup(owned);
+            g_disk[1] = strdup(colon + 1);
+            *colon = ':';
+            if (g_disk[0] == NULL || g_disk[1] == NULL)
+                return STASH_ERR_NOMEM;
+            g_ndisks = 2;
+        } else {
+            g_disk[0] = strdup(owned);
+            if (g_disk[0] == NULL)
+                return STASH_ERR_NOMEM;
+            g_ndisks = 1;
+        }
+    }
+
     if (stash_io_init(cfg->buf_size, cfg->pool_count) != 0)
         return STASH_ERR_NOMEM;
-    if (mkdir(g_data_dir_own, 0755) < 0 && errno != EEXIST)
-        return STASH_ERR_IO;
+    for (int i = 0; i < g_ndisks; i++) {
+        if (mkdir(g_disk[i], 0755) < 0 && errno != EEXIST)
+            return STASH_ERR_IO;
+    }
     return STASH_OK;
 }
 
 void stash_fini(void) {
     stash_io_fini();
     free(g_data_dir_own);
+    free(g_disk[0]);
+    free(g_disk[1]);
     g_data_dir_own = NULL;
+    g_disk[0] = g_disk[1] = NULL;
+    g_ndisks = 0;
     g_cfg.data_dir = NULL;
+}
+
+int
+stash_ndisks(void)
+{
+    return g_ndisks;
+}
+
+const char *
+stash_disk(int i)
+{
+    return disk_of(i);
+}
+
+int
+stash_mkbucket(const char *bucket)
+{
+    int i;
+
+    if (!bucket_ok(bucket))
+        return STASH_ERR_INVAL;
+    for (i = 0; i < (g_ndisks > 0 ? g_ndisks : 1); i++) {
+        char path[1024];
+        int n = snprintf(path, sizeof(path), "%s/%s", disk_of(i), bucket);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            return STASH_ERR_INVAL;
+        if (mkdir(path, 0755) < 0 && errno != EEXIST)
+            return STASH_ERR_IO;
+    }
+    return STASH_OK;
 }
 
 /* PUT object from file descriptor. Reads exactly meta->size bytes. */
 int stash_put_fd(const char *bucket, const char *key, int fd,
-                 struct stash_meta *meta) {
+                 struct stash_meta *meta, const char *payload_hash) {
     char obj_path[1024];
     char tmp_path[1100];
     char meta_path[1100];
@@ -224,7 +383,9 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     uint64_t xxh_lo = 0, xxh_hi = 0;
     XXH3_state_t xstate;
     MD5_CTX md5;
+    SHA256_CTX sha;
     unsigned char dig[MD5_DIGEST_LENGTH];
+    unsigned char shadig[SHA256_DIGEST_LENGTH];
     int out_fd = -1;
     int meta_fd = -1;
     int rc = STASH_ERR_IO;
@@ -261,6 +422,7 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
 
     XXH3_128bits_reset(&xstate);
     MD5_Init(&md5);
+    SHA256_Init(&sha);
     while (total < meta->size) {
         size_t chunk;
         ssize_t got;
@@ -286,6 +448,7 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         crc = crc64_nvme_update(crc, buf->data, (size_t)got);
         XXH3_128bits_update(&xstate, buf->data, (size_t)got);
         MD5_Update(&md5, buf->data, (size_t)got);
+        SHA256_Update(&sha, buf->data, (size_t)got);
         total += (uint64_t)got;
     }
     stash_buf_release(buf);
@@ -301,6 +464,15 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         m.mtime = (uint64_t)time(NULL);
     m.size = total;
     MD5_Final(dig, &md5);
+    SHA256_Final(shadig, &sha);
+    if (payload_hash != NULL && payload_hash[0] != '\0' &&
+        strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0) {
+        if (stash_sigv4_payload_digest_match(payload_hash, shadig,
+            sizeof shadig) != STASH_OK) {
+            rc = STASH_ERR_SIGV4;
+            goto out;
+        }
+    }
     memcpy(m.etag, dig, MD5_DIGEST_LENGTH);
     m.etag_len = MD5_DIGEST_LENGTH;
     XXH3_128bits_digest(&xstate, &xxh_lo, &xxh_hi);
@@ -326,6 +498,22 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         goto out;
     }
     meta_tmp[0] = '\0';
+    if (g_ndisks == 2) {
+        char mirror[1024], mm[1100];
+        int other = 1 - disk_index(key);
+        int mn = snprintf(mirror, sizeof mirror, "%s/%s/%s",
+            disk_of(other), bucket, key);
+        if (mn < 0 || (size_t)mn >= sizeof mirror)
+            return STASH_ERR_IO;
+        mn = snprintf(mm, sizeof mm, "%s.meta", mirror);
+        if (mn < 0 || (size_t)mn >= sizeof mm)
+            return STASH_ERR_IO;
+        if (copy_file(obj_path, mirror) != 0 || copy_file(meta_path, mm) != 0) {
+            unlink(mirror);
+            unlink(mm);
+            return STASH_ERR_IO;
+        }
+    }
     *meta = m;
     return STASH_OK;
 
@@ -352,8 +540,8 @@ int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
     int rc;
 
     if (out_fd < 0) return STASH_ERR_INVAL;
-    if (make_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
-        return STASH_ERR_INVAL;
+    if (find_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
+        return STASH_ERR_NOTFOUND;
 
     in_fd = open(obj_path, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) return STASH_ERR_NOTFOUND;
@@ -388,8 +576,8 @@ int stash_head(const char *bucket, const char *key, struct stash_meta *meta) {
     int rc;
 
     if (!meta) return STASH_ERR_INVAL;
-    if (make_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
-        return STASH_ERR_INVAL;
+    if (find_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
+        return STASH_ERR_NOTFOUND;
     n = snprintf(meta_path, sizeof(meta_path), "%s.meta", obj_path);
     if (n < 0 || (size_t)n >= sizeof(meta_path))
         return STASH_ERR_INVAL;
@@ -410,8 +598,8 @@ int stash_delete(const char *bucket, const char *key) {
     struct stat st;
     int n;
 
-    if (make_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
-        return STASH_ERR_INVAL;
+    if (find_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
+        return STASH_ERR_NOTFOUND;
     if (lstat(obj_path, &st) != 0)
         return STASH_ERR_NOTFOUND;
     n = snprintf(meta_path, sizeof(meta_path), "%s.meta", obj_path);
@@ -420,6 +608,20 @@ int stash_delete(const char *bucket, const char *key) {
     unlink(meta_path);
     if (unlink(obj_path) != 0 && errno != ENOENT)
         return STASH_ERR_IO;
+    if (g_ndisks == 2) {
+        int i;
+        for (i = 0; i < g_ndisks; i++) {
+            char alt[1024], am[1100];
+            int an = snprintf(alt, sizeof alt, "%s/%s/%s",
+                disk_of(i), bucket, key);
+            if (an < 0 || (size_t)an >= sizeof alt)
+                continue;
+            an = snprintf(am, sizeof am, "%s.meta", alt);
+            if (an > 0 && (size_t)an < sizeof am)
+                unlink(am);
+            unlink(alt);
+        }
+    }
     return STASH_OK;
 }
 
@@ -486,8 +688,11 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
     
     /* Create multipart directory */
     char mp_dir[1024];
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", g_cfg.data_dir, bucket, *upload_id);
+    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart", disk_of(0), bucket);
     mkdir(mp_dir, 0755);
+    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", disk_of(0), bucket, *upload_id);
+    if (mkdir(mp_dir, 0755) < 0 && errno != EEXIST)
+        return STASH_ERR_IO;
     
     return STASH_OK;
 }
@@ -498,13 +703,8 @@ int stash_multipart_put_part(const char *bucket, const char *key,
     (void)key;
     (void)meta;
     char part_path[1024];
-    stash_multipart_path(part_path, sizeof(part_path), g_cfg.data_dir, bucket, key, upload_id, part_number);
-    
-    /* Create parent directory */
-    char *dir = dirname(strdup(part_path));
-    mkdir(dir, 0755);
-    free(dir);
-    
+    stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket, key, upload_id, part_number);
+
     int out_fd = open(part_path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (out_fd < 0) return STASH_ERR_IO;
     
@@ -514,13 +714,30 @@ int stash_multipart_put_part(const char *bucket, const char *key,
         return STASH_ERR_NOMEM;
     }
     
-    while (1) {
-        ssize_t n = read(fd, buf->data, buf->cap);
-        if (n <= 0) break;
-        if (stash_pwrite_full(out_fd, buf->data, n, 0) != 0) {
-            stash_buf_release(buf);
-            close(out_fd);
-            return STASH_ERR_IO;
+    {
+        uint64_t want = meta && meta->size ? meta->size : (uint64_t)-1;
+        uint64_t got = 0;
+        off_t off = 0;
+        while (got < want) {
+            size_t chunk = buf->cap;
+            ssize_t n;
+            if (want != (uint64_t)-1 && (uint64_t)chunk > want - got)
+                chunk = (size_t)(want - got);
+            n = read(fd, buf->data, chunk);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (n == 0)
+                break;
+            if (stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
+                stash_buf_release(buf);
+                close(out_fd);
+                return STASH_ERR_IO;
+            }
+            off += n;
+            got += (uint64_t)n;
         }
     }
     
@@ -536,11 +753,13 @@ int stash_multipart_complete(const char *bucket, const char *key,
     (void)part_etags;
     /* Concatenate parts */
     char obj_path[1024];
-    snprintf(obj_path, sizeof(obj_path), "%s/%s/%s", g_cfg.data_dir, bucket, key);
+    snprintf(obj_path, sizeof(obj_path), "%s/%s/%s", disk_of(disk_index(key)), bucket, key);
     
     char tmp_path[1024];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", obj_path, getpid());
     
+    if (mkdir_parents(obj_path) != 0)
+        return STASH_ERR_IO;
     int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (out_fd < 0) return STASH_ERR_IO;
     
@@ -550,10 +769,13 @@ int stash_multipart_complete(const char *bucket, const char *key,
         return STASH_ERR_NOMEM;
     }
     
+    MD5_CTX md5;
+    unsigned char dig[MD5_DIGEST_LENGTH];
+    MD5_Init(&md5);
     off_t offset = 0;
     for (int i = 0; i < part_count; i++) {
         char part_path[1024];
-        stash_multipart_path(part_path, sizeof(part_path), g_cfg.data_dir, bucket, key, upload_id, part_numbers[i]);
+        stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket, key, upload_id, part_numbers[i]);
         
         int in_fd = open(part_path, O_RDONLY);
         if (in_fd < 0) {
@@ -573,6 +795,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
                 unlink(tmp_path);
                 return STASH_ERR_IO;
             }
+            MD5_Update(&md5, buf->data, (size_t)n);
             offset += n;
         }
         close(in_fd);
@@ -587,20 +810,92 @@ int stash_multipart_complete(const char *bucket, const char *key,
         unlink(tmp_path);
         return STASH_ERR_IO;
     }
-    
-    /* Clean up multipart directory */
-    char mp_dir[1024];
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", g_cfg.data_dir, bucket, upload_id);
-    // TODO: remove parts and directory
-    
+    {
+        struct stash_meta m;
+        char meta_path[1100];
+        int mfd, mn;
+        memset(&m, 0, sizeof m);
+        m.size = (uint64_t)offset;
+        m.mtime = (uint64_t)time(NULL);
+        MD5_Final(dig, &md5);
+        memcpy(m.etag, dig, MD5_DIGEST_LENGTH);
+        m.etag_len = MD5_DIGEST_LENGTH;
+        mn = snprintf(meta_path, sizeof meta_path, "%s.meta", obj_path);
+        if (mn < 0 || (size_t)mn >= sizeof meta_path)
+            return STASH_ERR_IO;
+        mfd = open(meta_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (mfd < 0)
+            return STASH_ERR_IO;
+        if (stash_meta_write(mfd, key, &m) != 0) {
+            close(mfd);
+            return STASH_ERR_IO;
+        }
+        close(mfd);
+    }
     return STASH_OK;
 }
 
 int stash_multipart_abort(const char *bucket, const char *key,
                           const char *upload_id) {
-    (void)key;
     char mp_dir[1024];
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", g_cfg.data_dir, bucket, upload_id);
-    // TODO: remove parts and directory
+    DIR *dir;
+    struct dirent *ent;
+    (void)key;
+    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s",
+        disk_of(0), bucket, upload_id);
+    dir = opendir(mp_dir);
+    if (dir) {
+        while ((ent = readdir(dir)) != NULL) {
+            char path[1200];
+            if (ent->d_name[0] == '.')
+                continue;
+            snprintf(path, sizeof path, "%s/%s", mp_dir, ent->d_name);
+            unlink(path);
+        }
+        closedir(dir);
+    }
+    rmdir(mp_dir);
     return STASH_OK;
+}
+
+int stash_multipart_complete_fd(const char *bucket, const char *key,
+                                const char *upload_id, int fd, size_t xml_len)
+{
+    char *xml;
+    int parts[10000];
+    int nparts = 0;
+    size_t got = 0;
+    char *p;
+    int rc;
+
+    if (xml_len > 1024 * 1024)
+        return STASH_ERR_INVAL;
+    xml = malloc(xml_len + 1);
+    if (xml == NULL)
+        return STASH_ERR_NOMEM;
+    while (got < xml_len) {
+        ssize_t n = read(fd, xml + got, xml_len - got);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            free(xml);
+            return STASH_ERR_IO;
+        }
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    xml[got] = '\0';
+    p = xml;
+    while ((p = strstr(p, "<PartNumber>")) != NULL && nparts < 10000) {
+        parts[nparts++] = atoi(p + 12);
+        p += 12;
+    }
+    free(xml);
+    if (nparts < 1)
+        return STASH_ERR_INVAL;
+    rc = stash_multipart_complete(bucket, key, upload_id, nparts, parts, NULL);
+    if (rc == STASH_OK)
+        stash_multipart_abort(bucket, key, upload_id);
+    return rc;
 }

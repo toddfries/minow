@@ -31,7 +31,7 @@ BEGIN {
     }
 }
 use Stash;
-use POSIX qw(setuid setgid getpwnam);
+use POSIX qw(setuid setgid getpwnam strftime);
 
 $| = 1;
 $SIG{PIPE} = "IGNORE";
@@ -44,6 +44,7 @@ binmode(STDOUT, ":unix");
 use constant {
     STASH_OK => 0,
     STASH_ERR_INVAL => -1,
+    STASH_ERR_SIGV4 => -4,
     STASH_ERR_NOTFOUND => -6,
 };
 
@@ -65,6 +66,13 @@ my $fsync_data = $cfg{fsync_data} // 1;
 my $rc = Stash::init($data_dir, $buf_size, $pool_count, $fsync_data);
 die "storage: stash_init failed: $rc\n" if $rc != STASH_OK;
 print STDERR "storage: started, data_dir=$data_dir\n";
+for my $d (split /:/, $data_dir) {
+    next if $d eq "";
+    Stash::unveil($d, "rwc") == 0 or die "storage: unveil $d: $!";
+}
+Stash::unveil() == 0 or die "storage: unveil lock: $!";
+Stash::pledge("stdio rpath wpath cpath inet recvfd") == 0
+    or die "storage: pledge: $!";
 
 while (1) {
     my ($mtype, $body, $cfd) = Stash::imsg_recv(fileno(STDIN));
@@ -108,7 +116,22 @@ sub serve {
 
     print STDERR "storage: $method bucket=$bucket key=$key clen=$clen\n";
     if ($method eq "PUT") {
-        do_put($cfd, $bucket, $key, $clen);
+        do_put($cfd, $bucket, $key, $clen, \%headers);
+    } elsif ($method eq "MKBUCKET") {
+        my $rc = Stash::mkbucket($bucket);
+        if ($rc == STASH_OK) {
+            Stash::http_simple($cfd, 200, "OK", "", "");
+        } else {
+            Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        }
+    } elsif ($method eq "MPU_INIT") {
+        do_mpu_init($cfd, $bucket, $key);
+    } elsif ($method eq "MPU_PART") {
+        do_mpu_part($cfd, $bucket, $key, $clen, \%headers);
+    } elsif ($method eq "MPU_COMPLETE") {
+        do_mpu_complete($cfd, $bucket, $key, $clen, \%headers);
+    } elsif ($method eq "MPU_ABORT") {
+        do_mpu_abort($cfd, $bucket, $key, \%headers);
     } elsif ($method eq "GET") {
         do_get($cfd, $bucket, $key, \%headers);
     } elsif ($method eq "HEAD") {
@@ -116,7 +139,13 @@ sub serve {
     } elsif ($method eq "DELETE") {
         do_delete($cfd, $bucket, $key);
     } elsif ($method eq "LIST") {
-        my $lrc = Stash::http_list($cfd, $bucket, $key);
+        my $max = $headers{"x-stash-max-keys"};
+        $max = 1000 if !defined $max || $max !~ /^\d+$/;
+        my $lrc = Stash::http_list($cfd, $bucket,
+            $headers{"x-stash-prefix"} // "",
+            $headers{"x-stash-delimiter"} // "",
+            $max + 0,
+            $headers{"x-stash-token"} // "");
         print STDERR "storage: list rc=$lrc\n" if $lrc != 0;
     } else {
         Stash::http_simple($cfd, 400, "Bad Request", "", "");
@@ -124,11 +153,19 @@ sub serve {
 }
 
 sub do_put {
-    my ($cfd, $bucket, $key, $clen) = @_;
-    my ($prc, $etag) = Stash::put($bucket, $key, $cfd, $clen);
+    my ($cfd, $bucket, $key, $clen, $headers) = @_;
+    my $ph = $headers->{"x-amz-content-sha256"} // "";
+    my ($prc, $etag) = Stash::put($bucket, $key, $cfd, $clen, $ph);
     if (!defined $prc || $prc != STASH_OK) {
-        my $status = (defined $prc && $prc == STASH_ERR_INVAL) ? 400 : 500;
-        my $msg = $status == 400 ? "Bad Request" : "Internal Server Error";
+        my $status = 500;
+        my $msg = "Internal Server Error";
+        if (defined $prc && $prc == STASH_ERR_INVAL) {
+            $status = 400;
+            $msg = "Bad Request";
+        } elsif (defined $prc && $prc == STASH_ERR_SIGV4) {
+            $status = 403;
+            $msg = "Forbidden";
+        }
         print STDERR "storage: put failed rc=" . ($prc // "undef") . "\n";
         Stash::http_simple($cfd, $status, $msg, "", "");
         return;
@@ -138,7 +175,7 @@ sub do_put {
 
 sub do_get {
     my ($cfd, $bucket, $key, $headers) = @_;
-    my ($size, undef, $etag) = Stash::head($bucket, $key);
+    my ($size, $mtime, $etag) = Stash::head($bucket, $key);
     if (!defined $size) {
         Stash::http_simple($cfd, 404, "Not Found", "", "");
         return;
@@ -149,6 +186,7 @@ sub do_get {
     my $msg = "OK";
     my $extra = "Accept-Ranges: bytes\r\n";
     $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
+    $extra .= "Last-Modified: " . http_date($mtime) . "\r\n" if $mtime;
 
     if (defined $headers->{range} && $headers->{range} ne "") {
         my $range = $headers->{range};
@@ -183,14 +221,74 @@ sub do_get {
 
 sub do_head {
     my ($cfd, $bucket, $key) = @_;
-    my ($size, undef, $etag) = Stash::head($bucket, $key);
+    my ($size, $mtime, $etag) = Stash::head($bucket, $key);
     if (!defined $size) {
         Stash::http_simple($cfd, 404, "Not Found", "", "");
         return;
     }
     my $extra = "Accept-Ranges: bytes\r\n";
     $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
+    $extra .= "Last-Modified: " . http_date($mtime) . "\r\n" if $mtime;
     Stash::http_header($cfd, 200, "OK", $size, $extra);
+}
+
+sub http_date {
+    my ($t) = @_;
+    return strftime("%a, %d %b %Y %H:%M:%S GMT", gmtime($t));
+}
+
+sub do_mpu_init {
+    my ($cfd, $bucket, $key) = @_;
+    my ($rc, $id) = Stash::mpu_init($bucket, $key);
+    if (!defined $rc || $rc != STASH_OK || !defined $id || $id eq "") {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<InitiateMultipartUploadResult>"
+        . "<Bucket>$bucket</Bucket><Key>$key</Key>"
+        . "<UploadId>$id</UploadId>"
+        . "</InitiateMultipartUploadResult>\n";
+    Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
+}
+
+sub do_mpu_part {
+    my ($cfd, $bucket, $key, $clen, $headers) = @_;
+    my $id = $headers->{"x-stash-upload-id"} // "";
+    my $part = $headers->{"x-stash-part-number"} // "";
+    if ($id eq "" || $part !~ /^\d+$/) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        return;
+    }
+    my $rc = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd, $clen);
+    if (!defined $rc || $rc != STASH_OK) {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    Stash::http_simple($cfd, 200, "OK", "ETag: \"part-$part\"\r\n", "");
+}
+
+sub do_mpu_complete {
+    my ($cfd, $bucket, $key, $clen, $headers) = @_;
+    my $id = $headers->{"x-stash-upload-id"} // "";
+    my $rc = Stash::mpu_complete($bucket, $key, $id, $cfd, $clen);
+    if (!defined $rc || $rc != STASH_OK) {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<CompleteMultipartUploadResult>"
+        . "<Bucket>$bucket</Bucket><Key>$key</Key>"
+        . "<ETag>\"complete\"</ETag>"
+        . "</CompleteMultipartUploadResult>\n";
+    Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
+}
+
+sub do_mpu_abort {
+    my ($cfd, $bucket, $key, $headers) = @_;
+    my $id = $headers->{"x-stash-upload-id"} // "";
+    Stash::mpu_abort($bucket, $key, $id);
+    Stash::http_simple($cfd, 204, "No Content", "", "");
 }
 
 sub do_delete {

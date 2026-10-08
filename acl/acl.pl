@@ -19,6 +19,16 @@
 use strict;
 use warnings;
 use POSIX qw(setuid setgid getpwnam);
+BEGIN {
+    for my $d ("lib", "../lib") {
+        if (-f "$d/Stash.pm") {
+            require lib;
+            lib->import($d);
+            last;
+        }
+    }
+}
+use Stash;
 use Time::Local qw(timegm);
 use FindBin qw($Bin);
 require DynaLoader;
@@ -54,6 +64,7 @@ my %credentials = (
 
 # FFI::Platypus is not installed. This .so is the libstash binding.
 load_sigv4();
+Stash::pledge("stdio unix recvfd") == 0 or die "acl: pledge: $!";
 
 use constant SKEW_MAX => 900;
 

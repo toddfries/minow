@@ -178,7 +178,7 @@ void test_sigv4(void) {
         }
     }
 
-    assert(stash_sigv4_check_payload_hash("UNSIGNED-PAYLOAD", 0) == STASH_ERR_SIGV4);
+    assert(stash_sigv4_check_payload_hash("UNSIGNED-PAYLOAD", 0) == STASH_OK);
     assert(stash_sigv4_check_payload_hash(
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         0) == STASH_OK);

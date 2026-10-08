@@ -73,6 +73,8 @@ my $server = IO::Socket::INET->new(
 
 $server->sockopt(TCP_NODELAY, 1);
 print STDERR "net: listening on $listen_addr\n";
+Stash::pledge("stdio inet unix sendfd recvfd") == 0
+    or die "net: pledge: $!";
 
 $SIG{TERM} = $SIG{INT} = sub {
     print STDERR "net: shutting down\n";
@@ -166,26 +168,51 @@ sub handle_request {
     }
 
     my $prefix = query_param($query, "prefix");
+    my $delim = query_param($query, "delimiter");
+    my $maxkeys = query_param($query, "max-keys");
+    my $token = query_param($query, "continuation-token");
+    my $upload_id = query_param($query, "uploadId");
+    my $part_number = query_param($query, "partNumber");
     my $op = $method;
     my $clen = "0";
-    if ($key eq "") {
+    if (query_has($query, "uploads") && $method eq "POST") {
+        $op = "MPU_INIT";
+    } elsif ($upload_id ne "" && $part_number ne "" && $method eq "PUT") {
+        $op = "MPU_PART";
+        $headers->{"x-stash-upload-id"} = $upload_id;
+        $headers->{"x-stash-part-number"} = $part_number;
+    } elsif ($upload_id ne "" && $method eq "POST") {
+        $op = "MPU_COMPLETE";
+        $headers->{"x-stash-upload-id"} = $upload_id;
+    } elsif ($upload_id ne "" && $method eq "DELETE") {
+        $op = "MPU_ABORT";
+        $headers->{"x-stash-upload-id"} = $upload_id;
+    } elsif ($key eq "") {
         if ($method eq "GET") {
             $op = "LIST";
-            $key = $prefix if defined $prefix && $prefix ne "";
+            $headers->{"x-stash-prefix"} = $prefix;
+            $headers->{"x-stash-delimiter"} = $delim;
+            $headers->{"x-stash-max-keys"} = $maxkeys eq "" ? "1000" : $maxkeys;
+            $headers->{"x-stash-token"} = $token;
+        } elsif ($method eq "PUT") {
+            $op = "MKBUCKET";
         } else {
             send_error($sock, 404, "Not Found");
             finish_client($sel, $sock);
             return;
         }
     }
-    if ($method eq "PUT") {
-        my $n = $headers->{"content-length"};
-        if (!defined $n || $n !~ /^\d+$/) {
-            send_error($sock, 411, "Length Required");
+    if (defined $headers->{"content-length"}) {
+        if ($headers->{"content-length"} !~ /^\d+$/) {
+            send_error($sock, 400, "Bad Request");
             finish_client($sel, $sock);
             return;
         }
-        $clen = $n;
+        $clen = $headers->{"content-length"};
+    } elsif ($method eq "PUT") {
+        send_error($sock, 411, "Length Required");
+        finish_client($sel, $sock);
+        return;
     }
 
     # Body stays in the kernel socket. Take the fd off select so those
@@ -273,6 +300,18 @@ sub parse_request {
         }
     }
     return ($method, $target, \%headers);
+}
+
+sub query_has {
+    my ($query, $want) = @_;
+    return 0 if !defined $query || $query eq "";
+    for my $pair (split /&/, $query) {
+        my ($k) = split /=/, $pair, 2;
+        next unless defined $k;
+        $k = url_decode($k);
+        return 1 if $k eq $want;
+    }
+    return 0;
 }
 
 sub query_param {

@@ -137,6 +137,16 @@ int stash_io_init(size_t buf_size, size_t pool_count) {
     return g_bufpool ? 0 : -1;
 }
 
+int stash_pledge(const char *promises) {
+    if (promises == NULL)
+        return -1;
+    return pledge(promises, NULL);
+}
+
+int stash_unveil(const char *path, const char *perms) {
+    return unveil(path, perms);
+}
+
 void stash_io_fini(void) {
     if (g_bufpool) {
         stash_bufpool_destroy(g_bufpool);

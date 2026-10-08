@@ -102,9 +102,13 @@ int stash_http_header(int fd, int status, const char *reason,
                       uint64_t content_length, const char *extra);
 int stash_http_simple(int fd, int status, const char *reason,
                       const char *extra, const void *body, size_t body_len);
-int stash_http_list(int fd, const char *bucket, const char *prefix);
+int stash_http_list(int fd, const char *bucket, const char *prefix,
+                   const char *delimiter, int max_keys,
+                   const char *continuation);
 
 /* Initialize/fini global buffer pool */
+int stash_pledge(const char *promises);
+int stash_unveil(const char *path, const char *perms);
 int stash_io_init(size_t buf_size, size_t pool_count);
 void stash_io_fini(void);
 
@@ -159,11 +163,17 @@ int stash_meta_read(int fd, char **key_out, struct stash_meta *meta);
 /* Object operations (storage process only).
  * stash_put_fd reads exactly meta->size bytes (not to EOF) and fills
  * crc64, xxh3, and a 16-byte raw MD5 etag on success. */
+/* payload_hash NULL or "" skips the check. A non-empty hash that
+ * does not match the bytes read is STASH_ERR_SIGV4 and the object
+ * is not renamed into place. */
 int stash_put_fd(const char *bucket, const char *key, int fd,
-                 struct stash_meta *meta);
+                 struct stash_meta *meta, const char *payload_hash);
+int stash_mkbucket(const char *bucket);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,
                     int fsync_data);
 const char *stash_data_dir(void);
+int stash_ndisks(void);
+const char *stash_disk(int i);
 int stash_bucket_dir(char *buf, size_t buflen, const char *bucket);
 int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
                        off_t offset, size_t len);
@@ -186,6 +196,8 @@ int stash_multipart_complete(const char *bucket, const char *key,
                              const char **part_etags);
 int stash_multipart_abort(const char *bucket, const char *key,
                           const char *upload_id);
+int stash_multipart_complete_fd(const char *bucket, const char *key,
+                                const char *upload_id, int fd, size_t xml_len);
 
 /* Configuration */
 struct stash_config {

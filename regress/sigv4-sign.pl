@@ -91,7 +91,7 @@ die "usage: sigv4-sign.pl METHOD PATH HOST [BODYFILE [DATE]]\n"
     unless defined $method && defined $path && defined $host;
 $method = uc $method;
 die "path must already be canonical\n"
-    if $path !~ m{\A/[A-Za-z0-9._~/-]*\z};
+    if $path !~ m{\A/[A-Za-z0-9._~/%-]*\z};
 $date = now_amz() if !defined $date || $date eq "";
 die "bad date\n" if $date !~ /^\d{8}T\d{6}Z$/;
 
@@ -104,7 +104,8 @@ if (defined $bodyfile && $bodyfile ne "" && $bodyfile ne "-") {
 }
 my $hash = sha256_hex($body);
 my $signed = "host;x-amz-content-sha256;x-amz-date";
-my $canon = "$method\n$path\n\n" .
+my $query = $ENV{SIGN_QUERY} // "";
+my $canon = "$method\n$path\n$query\n" .
     "host:$host\n" .
     "x-amz-content-sha256:$hash\n" .
     "x-amz-date:$date\n" .

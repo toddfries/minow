@@ -125,7 +125,10 @@ sub route_message {
     if ($src_name eq "net" && $type == 2) {
         my ($method) = split /\0/, $data, 2;
         if (defined $method && ($method eq "PUT" || $method eq "GET" ||
-            $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST")) {
+            $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST" ||
+            $method eq "MKBUCKET" || $method eq "MPU_INIT" ||
+            $method eq "MPU_PART" || $method eq "MPU_COMPLETE" ||
+            $method eq "MPU_ABORT")) {
             forward($children{storage}, 2, $data, $fd, "storage");
         } else {
             forward($children{acl}, 2, $data, -1, "acl");
@@ -231,6 +234,7 @@ for my $name (keys %children) {
 }
 
 print "objd running (pid $$)\n";
+Stash::pledge("stdio proc sendfd recvfd") == 0 or die "objd: pledge: $!";
 while (1) {
     reap_children();
     my @names = keys %children;

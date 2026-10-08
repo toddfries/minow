@@ -153,81 +153,259 @@ name_skip(const char *name)
 	return 0;
 }
 
-int
-stash_http_list(int fd, const char *bucket, const char *prefix)
+struct list_item {
+	char *name;
+	int common;
+	unsigned long long size;
+	time_t mtime;
+};
+
+static int
+item_cmp(const void *a, const void *b)
 {
-	char dirpath[1024];
+	const struct list_item *x = a;
+	const struct list_item *y = b;
+	int c = strcmp(x->name, y->name);
+	if (c != 0)
+		return c;
+	return x->common - y->common;
+}
+
+static int
+item_add(struct list_item **items, size_t *n, size_t *cap, const char *name,
+    int common, unsigned long long size, time_t mtime)
+{
+	size_t i;
+
+	for (i = 0; i < *n; i++) {
+		if (strcmp((*items)[i].name, name) == 0)
+			return 0;
+	}
+	if (*n == *cap) {
+		size_t nc = *cap ? *cap * 2 : 64;
+		struct list_item *ni = realloc(*items, nc * sizeof(*ni));
+		if (ni == NULL)
+			return -1;
+		*items = ni;
+		*cap = nc;
+	}
+	(*items)[*n].name = strdup(name);
+	if ((*items)[*n].name == NULL)
+		return -1;
+	(*items)[*n].common = common;
+	(*items)[*n].size = size;
+	(*items)[*n].mtime = mtime;
+	(*n)++;
+	return 0;
+}
+
+static int
+walk_dir(const char *dirpath, const char *rel, const char *prefix,
+    const char *delim, struct list_item **items, size_t *n, size_t *cap)
+{
 	DIR *dir;
 	struct dirent *ent;
+	size_t prelen = prefix ? strlen(prefix) : 0;
+
+	dir = opendir(dirpath);
+	if (dir == NULL)
+		return 0;
+	while ((ent = readdir(dir)) != NULL) {
+		char path[1200];
+		char key[1200];
+		struct stat st;
+		int kn;
+
+		if (ent->d_name[0] == '.')
+			continue;
+		if (strcmp(ent->d_name, ".multipart") == 0)
+			continue;
+		kn = snprintf(path, sizeof path, "%s/%s", dirpath, ent->d_name);
+		if (kn < 0 || (size_t)kn >= sizeof path)
+			continue;
+		if (rel[0] == '\0')
+			kn = snprintf(key, sizeof key, "%s", ent->d_name);
+		else
+			kn = snprintf(key, sizeof key, "%s/%s", rel, ent->d_name);
+		if (kn < 0 || (size_t)kn >= sizeof key)
+			continue;
+		if (name_skip(ent->d_name) && !S_ISDIR(lstat(path, &st) == 0 ? st.st_mode : 0))
+			continue;
+		if (lstat(path, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			if (walk_dir(path, key, prefix, delim, items, n, cap) != 0) {
+				closedir(dir);
+				return -1;
+			}
+			continue;
+		}
+		if (!S_ISREG(st.st_mode))
+			continue;
+		if (name_skip(ent->d_name))
+			continue;
+		if (prelen > 0 && strncmp(key, prefix, prelen) != 0)
+			continue;
+		if (delim != NULL && delim[0] != '\0') {
+			const char *rest = key + prelen;
+			const char *hit = strstr(rest, delim);
+			if (hit != NULL) {
+				char common[1200];
+				size_t clen = (size_t)(hit - key) + strlen(delim);
+				if (clen >= sizeof common)
+					continue;
+				memcpy(common, key, clen);
+				common[clen] = '\0';
+				if (item_add(items, n, cap, common, 1, 0, 0) != 0) {
+					closedir(dir);
+					return -1;
+				}
+				continue;
+			}
+		}
+		if (item_add(items, n, cap, key, 0, (unsigned long long)st.st_size,
+		    st.st_mtime) != 0) {
+			closedir(dir);
+			return -1;
+		}
+	}
+	closedir(dir);
+	return 0;
+}
+
+int
+stash_http_list(int fd, const char *bucket, const char *prefix,
+    const char *delimiter, int max_keys, const char *continuation)
+{
+	struct list_item *items = NULL;
+	size_t n = 0, cap = 0, i, shown = 0, start = 0;
 	struct xmlbuf xb;
-	int rc;
+	char dirpath[1024];
+	int disks, d, rc, truncated = 0;
+	char countb[32], maxb[32];
 
 	if (fd < 0)
 		return -1;
 	if (prefix == NULL)
 		prefix = "";
-	if (stash_bucket_dir(dirpath, sizeof(dirpath), bucket) != 0)
+	if (delimiter == NULL)
+		delimiter = "";
+	if (continuation == NULL)
+		continuation = "";
+	if (max_keys <= 0 || max_keys > 1000)
+		max_keys = 1000;
+	if (stash_bucket_dir(dirpath, sizeof dirpath, bucket) != 0)
 		return stash_http_simple(fd, 400, "Bad Request", "", "", 0);
 
-	dir = opendir(dirpath);
-	if (dir == NULL) {
-		return stash_http_simple(fd, 404, "Not Found", "", "", 0);
-	}
-
-	memset(&xb, 0, sizeof(xb));
-	if (xb_str(&xb, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-	    "<ListBucketResult>\n") != 0) {
-		closedir(dir);
-		free(xb.p);
-		return stash_http_simple(fd, 500, "Internal Server Error", "", "", 0);
-	}
-
-	while ((ent = readdir(dir)) != NULL) {
-		char path[1200];
-		struct stat st;
-		struct tm tm;
-		time_t mt;
-		char ts[32];
-		char sizeb[32];
-		int n;
-
-		if (name_skip(ent->d_name))
+	disks = stash_ndisks();
+	if (disks < 1)
+		disks = 1;
+	for (d = 0; d < disks; d++) {
+		const char *root = stash_disk(d);
+		int pn;
+		if (root == NULL)
 			continue;
-		if (prefix[0] != '\0' &&
-		    strncmp(ent->d_name, prefix, strlen(prefix)) != 0)
+		pn = snprintf(dirpath, sizeof dirpath, "%s/%s", root, bucket);
+		if (pn < 0 || (size_t)pn >= sizeof dirpath)
 			continue;
-		n = snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
-		if (n < 0 || (size_t)n >= sizeof(path))
-			continue;
-		if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
-			continue;
-		mt = st.st_mtime;
-		if (gmtime_r(&mt, &tm) == NULL)
-			continue;
-		if (strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
-			continue;
-		snprintf(sizeb, sizeof(sizeb), "%llu",
-		    (unsigned long long)st.st_size);
-		if (xb_str(&xb, "  <Contents>\n    <Key>") != 0 ||
-		    xb_escape(&xb, ent->d_name) != 0 ||
-		    xb_str(&xb, "</Key>\n    <Size>") != 0 ||
-		    xb_str(&xb, sizeb) != 0 ||
-		    xb_str(&xb, "</Size>\n    <LastModified>") != 0 ||
-		    xb_str(&xb, ts) != 0 ||
-		    xb_str(&xb, "</LastModified>\n  </Contents>\n") != 0) {
-			closedir(dir);
-			free(xb.p);
+		if (walk_dir(dirpath, "", prefix, delimiter, &items, &n, &cap) != 0) {
+			for (i = 0; i < n; i++)
+				free(items[i].name);
+			free(items);
 			return stash_http_simple(fd, 500, "Internal Server Error",
 			    "", "", 0);
 		}
 	}
-	closedir(dir);
+	if (n > 1)
+		qsort(items, n, sizeof(items[0]), item_cmp);
+	if (continuation[0] != '\0') {
+		for (start = 0; start < n; start++) {
+			if (strcmp(items[start].name, continuation) > 0)
+				break;
+		}
+	}
+
+	memset(&xb, 0, sizeof xb);
+	snprintf(maxb, sizeof maxb, "%d", max_keys);
+	if (xb_str(&xb, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<ListBucketResult>\n  <Name>") != 0 ||
+	    xb_escape(&xb, bucket) != 0 ||
+	    xb_str(&xb, "</Name>\n  <Prefix>") != 0 ||
+	    xb_escape(&xb, prefix) != 0 ||
+	    xb_str(&xb, "</Prefix>\n  <Delimiter>") != 0 ||
+	    xb_escape(&xb, delimiter) != 0 ||
+	    xb_str(&xb, "</Delimiter>\n  <MaxKeys>") != 0 ||
+	    xb_str(&xb, maxb) != 0 ||
+	    xb_str(&xb, "</MaxKeys>\n") != 0) {
+		rc = -1;
+		goto done;
+	}
+
+	for (i = start; i < n; i++) {
+		if ((int)shown >= max_keys) {
+			truncated = 1;
+			break;
+		}
+		if (items[i].common) {
+			if (xb_str(&xb, "  <CommonPrefixes>\n    <Prefix>") != 0 ||
+			    xb_escape(&xb, items[i].name) != 0 ||
+			    xb_str(&xb, "</Prefix>\n  </CommonPrefixes>\n") != 0) {
+				rc = -1;
+				goto done;
+			}
+		} else {
+			struct tm tm;
+			char ts[32], sizeb[32];
+			if (gmtime_r(&items[i].mtime, &tm) == NULL)
+				continue;
+			if (strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
+				continue;
+			snprintf(sizeb, sizeof sizeb, "%llu", items[i].size);
+			if (xb_str(&xb, "  <Contents>\n    <Key>") != 0 ||
+			    xb_escape(&xb, items[i].name) != 0 ||
+			    xb_str(&xb, "</Key>\n    <Size>") != 0 ||
+			    xb_str(&xb, sizeb) != 0 ||
+			    xb_str(&xb, "</Size>\n    <LastModified>") != 0 ||
+			    xb_str(&xb, ts) != 0 ||
+			    xb_str(&xb, "</LastModified>\n  </Contents>\n") != 0) {
+				rc = -1;
+				goto done;
+			}
+		}
+		shown++;
+	}
+	snprintf(countb, sizeof countb, "%zu", shown);
+	if (xb_str(&xb, "  <KeyCount>") != 0 || xb_str(&xb, countb) != 0 ||
+	    xb_str(&xb, "</KeyCount>\n  <IsTruncated>") != 0 ||
+	    xb_str(&xb, truncated ? "true" : "false") != 0 ||
+	    xb_str(&xb, "</IsTruncated>\n") != 0) {
+		rc = -1;
+		goto done;
+	}
+	if (truncated && i > 0) {
+		if (xb_str(&xb, "  <NextContinuationToken>") != 0 ||
+		    xb_escape(&xb, items[i - 1].name) != 0 ||
+		    xb_str(&xb, "</NextContinuationToken>\n") != 0) {
+			rc = -1;
+			goto done;
+		}
+	}
 	if (xb_str(&xb, "</ListBucketResult>\n") != 0) {
-		free(xb.p);
-		return stash_http_simple(fd, 500, "Internal Server Error", "", "", 0);
+		rc = -1;
+		goto done;
 	}
 	rc = stash_http_simple(fd, 200, "OK", "Content-Type: application/xml\r\n",
 	    xb.p, xb.n);
 	free(xb.p);
+	xb.p = NULL;
+
+done:
+	for (i = 0; i < n; i++)
+		free(items[i].name);
+	free(items);
+	if (rc < 0) {
+		free(xb.p);
+		return stash_http_simple(fd, 500, "Internal Server Error", "", "", 0);
+	}
 	return rc;
 }

@@ -18,7 +18,9 @@ Not done:
 - The payload hash is checked as a header. The disk path does not yet compare it to the bytes it reads (`stash_sigv4_payload_digest_match` is the hook).
 - No multipart, no pledge, no unveil. `regress/03-rclone-basic.sh` is not a passing gate yet.
 
-Next: Phase 3 rclone, below. Before that, and again before the step after it, check `xai.credits.credit_remaining_percent` and stop if it is 20 or lower.
+`regress/03-rclone-basic.sh` passes. List prefix, delimiter, and max-keys are in the list response. A 10 MiB object uploaded as two 5 MiB parts round-trips. Each child pledges through `libstash` because this Perl has no `pledge` builtin. Two disks are `/usr/obj/minow` and `/home/todd/minow` (`/home` itself is not writable). Each object is mirrored to the other disk; deleting the primary copy still GETs. That mirror is the start of erasure coding, not Reed-Solomon.
+
+Not done: 128-way RSS gate, a scrub of aborted multipart parts beyond the complete path, Reed-Solomon, IAM, a second node.
 
 # objd
 

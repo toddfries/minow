@@ -411,7 +411,10 @@ static int normalize_hash(const char *in, char out[65]) {
 		return 0;
 	}
 	if (trim_copy(in, tmp, sizeof tmp) != 0) return -1;
-	if (strcmp(tmp, "UNSIGNED-PAYLOAD") == 0) return -1;
+	if (strcmp(tmp, "UNSIGNED-PAYLOAD") == 0) {
+		memcpy(out, tmp, sizeof "UNSIGNED-PAYLOAD");
+		return 0;
+	}
 	if (strlen(tmp) != 64) return -1;
 	for (i = 0; i < 64; i++) {
 		unsigned char c = (unsigned char)tmp[i];
@@ -444,8 +447,11 @@ int stash_sigv4_check_payload_hash(const char *payload_hash, size_t body_len) {
 		return STASH_OK;
 	if (trim_copy(payload_hash, tmp, sizeof tmp) != 0)
 		return STASH_ERR_SIGV4;
+	/* rclone streams the body and signs this token instead of a
+	 * digest. There is nothing to compare. A real hex digest is
+	 * still checked against the bytes in stash_put_fd. */
 	if (strcmp(tmp, "UNSIGNED-PAYLOAD") == 0)
-		return STASH_ERR_SIGV4;
+		return STASH_OK;
 	if (normalize_hash(tmp, hash) != 0)
 		return STASH_ERR_SIGV4;
 	if (body_len == 0) {
@@ -553,7 +559,7 @@ int stash_sigv4_canonical(const char *method, const char *path,
 	if (app(out, out_cap, &o, "\n", 1) ||
 	    app(out, out_cap, &o, signed_headers, strlen(signed_headers)) ||
 	    app(out, out_cap, &o, "\n", 1) ||
-	    app(out, out_cap, &o, hash, 64))
+	    app(out, out_cap, &o, hash, strlen(hash)))
 		return STASH_ERR_NOMEM;
 	*out_len = o;
 	return STASH_OK;

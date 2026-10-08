@@ -20,6 +20,8 @@ set -e
 
 echo "=== Testing build ==="
 
+cd /home/todd/git/sw/minow
+
 # Check binaries exist in their respective obj/ subdirectories
 test -x parent/obj/objd
 test -x stashctl-dir/obj/stashctl
