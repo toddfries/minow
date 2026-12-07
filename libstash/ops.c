@@ -734,9 +734,11 @@ bad:
 
 int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
-                             const struct stash_meta *meta) {
-    (void)meta;
+                             const struct stash_meta *meta,
+                             const char *payload_hash) {
     char part_path[1024];
+    SHA256_CTX sha;
+    unsigned char shadig[SHA256_DIGEST_LENGTH];
 
     if (!bucket_ok(bucket) || !key_ok(key) || !upload_id_ok(upload_id) ||
         part_number < 1 || part_number > 10000)
@@ -763,6 +765,7 @@ int stash_multipart_put_part(const char *bucket, const char *key,
         uint64_t want = meta ? meta->size : 0;
         uint64_t got = 0;
         off_t off = 0;
+        SHA256_Init(&sha);
         while (got < want) {
             size_t chunk = buf->cap;
             ssize_t n;
@@ -780,15 +783,25 @@ int stash_multipart_put_part(const char *bucket, const char *key,
                 unlink(part_path);
                 return STASH_ERR_IO;
             }
+            SHA256_Update(&sha, buf->data, (size_t)n);
             off += n;
             got += (uint64_t)n;
         }
+        SHA256_Final(shadig, &sha);
     }
     
     stash_buf_release(buf);
     if (g_cfg.fsync_data)
         fsync(out_fd);
     close(out_fd);
+    /* Same rule as put_fd: a real digest must match the bytes read. */
+    if (payload_hash != NULL && payload_hash[0] != '\0' &&
+        strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0 &&
+        stash_sigv4_payload_digest_match(payload_hash, shadig,
+        sizeof shadig) != STASH_OK) {
+        unlink(part_path);
+        return STASH_ERR_SIGV4;
+    }
     return STASH_OK;
 }
 
@@ -923,8 +936,10 @@ int stash_multipart_abort(const char *bucket, const char *key,
 }
 
 int stash_multipart_complete_fd(const char *bucket, const char *key,
-                                const char *upload_id, int fd, size_t xml_len)
+                                const char *upload_id, int fd, size_t xml_len,
+                                const char *payload_hash)
 {
+    unsigned char shadig[SHA256_DIGEST_LENGTH];
     char *xml;
     int parts[10000];
     int nparts = 0;
@@ -950,6 +965,19 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
         got += (size_t)n;
     }
     xml[got] = '\0';
+    if (got != xml_len) {
+        free(xml);
+        return STASH_ERR_IO;
+    }
+    if (payload_hash != NULL && payload_hash[0] != '\0' &&
+        strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0) {
+        SHA256((const unsigned char *)xml, got, shadig);
+        if (stash_sigv4_payload_digest_match(payload_hash, shadig,
+            sizeof shadig) != STASH_OK) {
+            free(xml);
+            return STASH_ERR_SIGV4;
+        }
+    }
     p = xml;
     while ((p = strstr(p, "<PartNumber>")) != NULL && nparts < 10000) {
         parts[nparts++] = atoi(p + 12);

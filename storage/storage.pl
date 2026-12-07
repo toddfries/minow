@@ -261,6 +261,18 @@ sub do_mpu_init {
     Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
 }
 
+# Same mapping do_put uses: bad input 400, digest mismatch 403, else 500.
+sub mpu_fail {
+    my ($cfd, $rc) = @_;
+    if (defined $rc && $rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } elsif (defined $rc && $rc == STASH_ERR_SIGV4) {
+        Stash::http_simple($cfd, 403, "Forbidden", "", "");
+    } else {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    }
+}
+
 sub do_mpu_part {
     my ($cfd, $bucket, $key, $clen, $headers) = @_;
     my $id = $headers->{"x-stash-upload-id"} // "";
@@ -269,9 +281,10 @@ sub do_mpu_part {
         Stash::http_simple($cfd, 400, "Bad Request", "", "");
         return;
     }
-    my $rc = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd, $clen);
+    my $rc = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd, $clen,
+        $headers->{"x-amz-content-sha256"} // "");
     if (!defined $rc || $rc != STASH_OK) {
-        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        mpu_fail($cfd, $rc);
         return;
     }
     Stash::http_simple($cfd, 200, "OK", "ETag: \"part-$part\"\r\n", "");
@@ -280,9 +293,10 @@ sub do_mpu_part {
 sub do_mpu_complete {
     my ($cfd, $bucket, $key, $clen, $headers) = @_;
     my $id = $headers->{"x-stash-upload-id"} // "";
-    my $rc = Stash::mpu_complete($bucket, $key, $id, $cfd, $clen);
+    my $rc = Stash::mpu_complete($bucket, $key, $id, $cfd, $clen,
+        $headers->{"x-amz-content-sha256"} // "");
     if (!defined $rc || $rc != STASH_OK) {
-        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        mpu_fail($cfd, $rc);
         return;
     }
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

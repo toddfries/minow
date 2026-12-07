@@ -298,25 +298,32 @@ static XS(xs_mpu_part)
 	struct stash_meta meta;
 	int rc;
 
-	if (items != 6)
-		croak("Usage: Stash::mpu_part(bucket, key, upload, part, fd, size)");
+	const char *ph = NULL;
+
+	if (items < 6 || items > 7)
+		croak("Usage: Stash::mpu_part(bucket, key, upload, part, fd, size, payload_hash=)");
 	memset(&meta, 0, sizeof(meta));
 	meta.size = (uint64_t)strtoull(SvPV_nolen(ST(5)), NULL, 10);
+	if (items >= 7 && SvOK(ST(6)) && SvCUR(ST(6)) > 0)
+		ph = SvPV_nolen(ST(6));
 	rc = stash_multipart_put_part(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
-	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta);
+	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta, ph);
 	XSRETURN_IV(rc);
 }
 
 static XS(xs_mpu_complete)
 {
 	dXSARGS;
+	const char *ph = NULL;
 	int rc;
 
-	if (items != 5)
-		croak("Usage: Stash::mpu_complete(bucket, key, upload, fd, size)");
+	if (items < 5 || items > 6)
+		croak("Usage: Stash::mpu_complete(bucket, key, upload, fd, size, payload_hash=)");
+	if (items >= 6 && SvOK(ST(5)) && SvCUR(ST(5)) > 0)
+		ph = SvPV_nolen(ST(5));
 	rc = stash_multipart_complete_fd(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
 	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)),
-	    (size_t)strtoull(SvPV_nolen(ST(4)), NULL, 10));
+	    (size_t)strtoull(SvPV_nolen(ST(4)), NULL, 10), ph);
 	XSRETURN_IV(rc);
 }
 

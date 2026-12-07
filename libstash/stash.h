@@ -189,17 +189,22 @@ int stash_list_prefix(const char *bucket, const char *prefix,
 
 /* Multipart */
 int stash_multipart_init(const char *bucket, const char *key, char **upload_id);
+/* payload_hash as for stash_put_fd: a real hex digest that does not
+ * match the part bytes is STASH_ERR_SIGV4 and the part is removed. */
 int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
-                             const struct stash_meta *meta);
+                             const struct stash_meta *meta,
+                             const char *payload_hash);
 int stash_multipart_complete(const char *bucket, const char *key,
                              const char *upload_id, int part_count,
                              const int *part_numbers,
                              const char **part_etags);
 int stash_multipart_abort(const char *bucket, const char *key,
                           const char *upload_id);
+/* payload_hash covers the request XML (xml_len bytes) read from fd. */
 int stash_multipart_complete_fd(const char *bucket, const char *key,
-                                const char *upload_id, int fd, size_t xml_len);
+                                const char *upload_id, int fd, size_t xml_len,
+                                const char *payload_hash);
 
 /* Configuration */
 struct stash_config {
