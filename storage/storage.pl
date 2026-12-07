@@ -249,6 +249,16 @@ sub http_date {
     return strftime("%a, %d %b %Y %H:%M:%S GMT", gmtime($t));
 }
 
+# Bucket and key come from the request and may hold & or < (a key such as
+# "a&b" is legal in S3); unescaped they made the result XML invalid.
+sub xml_escape {
+    my ($s) = @_;
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    return $s;
+}
+
 sub do_mpu_init {
     my ($cfd, $bucket, $key) = @_;
     my ($rc, $id) = Stash::mpu_init($bucket, $key);
@@ -258,7 +268,8 @@ sub do_mpu_init {
     }
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         . "<InitiateMultipartUploadResult>"
-        . "<Bucket>$bucket</Bucket><Key>$key</Key>"
+        . "<Bucket>" . xml_escape($bucket) . "</Bucket><Key>"
+        . xml_escape($key) . "</Key>"
         . "<UploadId>$id</UploadId>"
         . "</InitiateMultipartUploadResult>\n";
     Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
@@ -310,7 +321,8 @@ sub do_mpu_complete {
     }
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         . "<CompleteMultipartUploadResult>"
-        . "<Bucket>$bucket</Bucket><Key>$key</Key>"
+        . "<Bucket>" . xml_escape($bucket) . "</Bucket><Key>"
+        . xml_escape($key) . "</Key>"
         . "<ETag>&quot;$etag&quot;</ETag>"
         . "</CompleteMultipartUploadResult>\n";
     Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
