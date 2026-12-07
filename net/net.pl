@@ -385,7 +385,14 @@ sub parse_request {
     for my $line (split /\r\n/, $rest, -1) {
         next if $line eq "";
         if ($line =~ /^([^:\s]+):\s*(.*)$/) {
-            $headers{lc($1)} = $2;
+            my ($name, $val) = (lc($1), $2);
+            $val =~ s/\s+\z//;
+            # Repeated headers are one comma-joined value, which is also
+            # what SigV4 signs (canonical headers combine duplicates with
+            # ","). Last-wins let a client sign one value and have us act
+            # on another, or send two Content-Lengths.
+            $headers{$name} = exists $headers{$name}
+                ? "$headers{$name},$val" : $val;
         }
     }
     return ($method, $target, \%headers);
