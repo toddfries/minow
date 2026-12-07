@@ -22,6 +22,9 @@ echo "=== Testing rclone basic operations ==="
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# acl reads its credential from this file, not from code.
+OBJD_CONF="$ROOT/regress/minow.conf"
+export OBJD_CONF
 
 rm -rf /tmp/minow_test /tmp/testdata /tmp/hello.out
 mkdir -p /tmp/minow_test

@@ -22,6 +22,9 @@ echo "=== Testing imsg protocol ==="
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# acl reads its credential from this file, not from code.
+OBJD_CONF="$ROOT/regress/minow.conf"
+export OBJD_CONF
 
 # Start objd in background
 OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &

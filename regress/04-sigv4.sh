@@ -20,6 +20,9 @@ set -e
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# acl reads its credential from this file, not from code.
+OBJD_CONF="$ROOT/regress/minow.conf"
+export OBJD_CONF
 
 PORT=19073
 HOST="127.0.0.1:$PORT"
