@@ -127,7 +127,8 @@ int stash_sigv4_verify(const char *access_key, const char *secret_key,
 
 /* Canonical request from the pieces acl already has.
  * header_blob is name\0value\0 pairs (length-bounded, not a C string).
- * payload_hash NULL or "" is SHA256(""); UNSIGNED-PAYLOAD is rejected.
+ * payload_hash NULL or "" is SHA256(""); UNSIGNED-PAYLOAD is accepted
+ * (rclone signs that token instead of a digest of the body).
  * Signed header names must be lowercase and strictly sorted.
  */
 int stash_sigv4_canonical(const char *method, const char *path,
