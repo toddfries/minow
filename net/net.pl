@@ -386,6 +386,9 @@ sub parse_request {
         next if $line eq "";
         if ($line =~ /^([^:\s]+):\s*(.*)$/) {
             my ($name, $val) = (lc($1), $2);
+            # acl and storage frames are NUL-separated name=value; a name
+            # holding '=' would split at the wrong place there.
+            return if $name =~ /=/;
             $val =~ s/\s+\z//;
             # Repeated headers are one comma-joined value, which is also
             # what SigV4 signs (canonical headers combine duplicates with
