@@ -169,6 +169,14 @@ sub handle_request {
     my ($bucket, $key) = ($1, $2 // "");
     $bucket = url_decode($bucket);
     $key = url_decode($key);
+    # %00 decodes to NUL after queue_auth's raw-path check would see it.
+    # NUL is the field separator in the acl and storage frames, so a key
+    # such as "a%00b" shifts every later field (content-length, headers).
+    if ($bucket =~ /\0/ || $key =~ /\0/) {
+        send_error($sock, 400, "Bad Request");
+        finish_client($sel, $sock);
+        return;
+    }
 
     if (($headers->{"transfer-encoding"} // "") =~ /chunked/i) {
         send_error($sock, 400, "Bad Request");
