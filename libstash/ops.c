@@ -129,6 +129,33 @@ key_ok(const char *key)
     return 1;
 }
 
+/* Final component only. Object "a" uses a.meta; temps are a.tmp.pid.seq.
+ * A key that collides with those names is refused on write. GET/DELETE
+ * of a name that already exists still go through key_ok / find_obj_path. */
+static int
+key_reserved(const char *key)
+{
+    const char *base;
+    size_t n;
+
+    if (key == NULL)
+        return 1;
+    base = strrchr(key, '/');
+    base = base ? base + 1 : key;
+    n = strlen(base);
+    if (n >= 5 && strcmp(base + n - 5, ".meta") == 0)
+        return 1;
+    if (strstr(base, ".tmp.") != NULL)
+        return 1;
+    return 0;
+}
+
+static int
+key_writable(const char *key)
+{
+    return key_ok(key) && !key_reserved(key);
+}
+
 /* Upload ids come from the client's query string and become a directory
  * name under .multipart/. Only the characters objd itself generates. */
 static int
@@ -151,7 +178,7 @@ make_obj_path(char *buf, size_t buflen, const char *bucket, const char *key)
 {
     int n;
 
-    if (g_cfg.data_dir == NULL || !bucket_ok(bucket) || !key_ok(key))
+    if (g_cfg.data_dir == NULL || !bucket_ok(bucket) || !key_writable(key))
         return -1;
     n = snprintf(buf, buflen, "%s/%s/%s", disk_of(disk_index(key)), bucket, key);
     if (n < 0 || (size_t)n >= buflen)
@@ -703,7 +730,7 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
     int n;
 
     *upload_id = NULL;
-    if (!bucket_ok(bucket) || !key_ok(key))
+    if (!bucket_ok(bucket) || !key_writable(key))
         return STASH_ERR_INVAL;
     /* Generate upload ID */
     *upload_id = malloc(64);
@@ -740,7 +767,7 @@ int stash_multipart_put_part(const char *bucket, const char *key,
     SHA256_CTX sha;
     unsigned char shadig[SHA256_DIGEST_LENGTH];
 
-    if (!bucket_ok(bucket) || !key_ok(key) || !upload_id_ok(upload_id) ||
+    if (!bucket_ok(bucket) || !key_writable(key) || !upload_id_ok(upload_id) ||
         part_number < 1 || part_number > 10000)
         return STASH_ERR_INVAL;
     if (stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket,

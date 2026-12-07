@@ -250,7 +250,7 @@ sub do_mpu_init {
     my ($cfd, $bucket, $key) = @_;
     my ($rc, $id) = Stash::mpu_init($bucket, $key);
     if (!defined $rc || $rc != STASH_OK || !defined $id || $id eq "") {
-        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        mpu_fail($cfd, $rc // STASH_ERR_INVAL);
         return;
     }
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

@@ -32,6 +32,9 @@ cat > test_libstash.c << 'TESTEOF'
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <openssl/sha.h>
 
 void test_crc64() {
@@ -208,11 +211,111 @@ void test_sigv4(void) {
     printf("SigV4 vector test passed\n");
 }
 
+
+static int
+empty_pipe(void)
+{
+    int p[2];
+    if (pipe(p) != 0)
+        return -1;
+    close(p[1]);
+    return p[0];
+}
+
+void test_reserved_keys(void) {
+    char dir[] = "/tmp/minow-reserved-XXXXXX";
+    char path[640], metap[640];
+    struct stash_meta m;
+    struct stat st;
+    int fd, out;
+    char *id = NULL;
+    char got[8];
+    ssize_t n;
+
+    assert(mkdtemp(dir) != NULL);
+    assert(stash_init_args(dir, 65536, 16, 0) == STASH_OK);
+    assert(stash_mkbucket("b") == STASH_OK);
+
+    memset(&m, 0, sizeof m);
+    m.size = 0;
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "foo.meta", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "dir/foo.meta", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "foo.tmp.1", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "dir/a.tmp.b", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    assert(stash_multipart_init("b", "x.meta", &id) == STASH_ERR_INVAL);
+    assert(id == NULL);
+    assert(stash_multipart_init("b", "x.tmp.y", &id) == STASH_ERR_INVAL);
+
+    /* A normal key still writes. */
+    {
+        int pfd[2];
+        assert(pipe(pfd) == 0);
+        assert(write(pfd[1], "v", 1) == 1);
+        close(pfd[1]);
+        memset(&m, 0, sizeof m);
+        m.size = 1;
+        assert(stash_put_fd("b", "ok", pfd[0], &m, NULL) == STASH_OK);
+        close(pfd[0]);
+    }
+
+    /* GET and DELETE of a reserved name that already exists still work. */
+    n = snprintf(path, sizeof path, "%s/b/legacy.meta", dir);
+    assert(n > 0 && (size_t)n < sizeof path);
+    n = snprintf(metap, sizeof metap, "%s.meta", path);
+    assert(n > 0 && (size_t)n < sizeof metap);
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    assert(fd >= 0);
+    assert(write(fd, "z", 1) == 1);
+    close(fd);
+    out = open(metap, O_RDWR | O_CREAT | O_EXCL, 0644);
+    assert(out >= 0);
+    memset(&m, 0, sizeof m);
+    m.size = 1;
+    m.etag_len = 16;
+    assert(stash_meta_write(out, "legacy.meta", &m) == 0);
+    close(out);
+    memset(&m, 0, sizeof m);
+    assert(stash_head("b", "legacy.meta", &m) == STASH_OK);
+    assert(m.size == 1);
+    {
+        char gout[640];
+        int gfd;
+        n = snprintf(gout, sizeof gout, "%s/got", dir);
+        assert(n > 0);
+        gfd = open(gout, O_RDWR | O_CREAT | O_EXCL, 0644);
+        assert(gfd >= 0);
+        assert(stash_get_sendfile(gfd, "b", "legacy.meta", 0, 1) == STASH_OK);
+        assert(lseek(gfd, 0, SEEK_SET) == 0);
+        assert(read(gfd, got, 1) == 1 && got[0] == 'z');
+        close(gfd);
+    }
+    assert(stash_delete("b", "legacy.meta") == STASH_OK);
+    assert(stat(path, &st) != 0);
+
+    stash_fini();
+    /* Best-effort cleanup of the temp tree. */
+    {
+        char cmd[700];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+        (void)system(cmd);
+    }
+    printf("Reserved key test passed\n");
+}
+
 int main() {
     test_crc64();
     test_xxh3();
     test_meta_serialize();
     test_sigv4();
+    test_reserved_keys();
     printf("All unit tests passed\n");
     return 0;
 }
