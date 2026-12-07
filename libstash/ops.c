@@ -37,13 +37,6 @@
 #include <openssl/sha.h>
 
 /* Internal: build paths */
-static int stash_bucket_path(char *buf, size_t buf_len, const char *data_dir,
-                             const char *bucket) {
-    int n = snprintf(buf, buf_len, "%s/%s", data_dir, bucket);
-    if (n < 0 || (size_t)n >= buf_len) return -1;
-    return 0;
-}
-
 static int stash_multipart_path(char *buf, size_t buf_len, const char *data_dir,
                                 const char *bucket, const char *key,
                                 const char *upload_id, int part_number) {
@@ -716,60 +709,6 @@ int stash_delete(const char *bucket, const char *key) {
             unlink(alt);
         }
     }
-    return STASH_OK;
-}
-
-/* List objects with prefix */
-int stash_list_prefix(const char *bucket, const char *prefix,
-                      const char *delimiter, size_t max_keys,
-                      const char *continuation_token,
-                      char ***keys, char ***prefixes, size_t *count,
-                      char **next_token) {
-    (void)delimiter;
-    if (!bucket) return STASH_ERR_INVAL;
-    
-    char bucket_path[1024];
-    stash_bucket_path(bucket_path, sizeof(bucket_path), g_cfg.data_dir, bucket);
-    
-    DIR *dir = opendir(bucket_path);
-    if (!dir) return STASH_ERR_NOTFOUND;
-    
-    size_t capacity = 64;
-    *keys = calloc(capacity, sizeof(char*));
-    *prefixes = calloc(capacity, sizeof(char*));
-    *count = 0;
-    *next_token = NULL;
-    
-    struct dirent *ent;
-    int skip = continuation_token ? atoi(continuation_token) : 0;
-    int seen = 0;
-    
-    while ((ent = readdir(dir)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strstr(ent->d_name, ".meta") || strstr(ent->d_name, ".tmp.")) continue;
-        
-        if (prefix && strncmp(ent->d_name, prefix, strlen(prefix)) != 0) continue;
-        
-        if (seen++ < skip) continue;
-        
-        if (*count >= max_keys) {
-            *next_token = malloc(32);
-            snprintf(*next_token, 32, "%zu", (size_t)skip + max_keys);
-            break;
-        }
-        
-        if (*count >= capacity) {
-            capacity *= 2;
-            *keys = realloc(*keys, capacity * sizeof(char*));
-            *prefixes = realloc(*prefixes, capacity * sizeof(char*));
-        }
-        
-        (*keys)[*count] = strdup(ent->d_name);
-        (*prefixes)[*count] = NULL;  /* CommonPrefixes not implemented yet */
-        (*count)++;
-    }
-    
-    closedir(dir);
     return STASH_OK;
 }
 

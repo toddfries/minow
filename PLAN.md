@@ -121,7 +121,7 @@ Keep this ABI tiny and stable:
 - `stash_crc64(...)` / `stash_xxh3(...)`
 - `stash_put_fd(bucket, key, fd, len, meta)`
 - `stash_get_sendfile(out_fd, bucket, key, off, len)`
-- `stash_head(...)`, `stash_delete(...)`, `stash_list_prefix(...)`
+- `stash_head(...)`, `stash_delete(...)`, `stash_http_list(...)`
 - `stash_multipart_{init,put,complete,abort}`
 - later: `stash_ec_{encode,decode,heal}`  (do not invent this in Perl)
 

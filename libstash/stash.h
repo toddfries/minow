@@ -182,11 +182,6 @@ int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
                        off_t offset, size_t len);
 int stash_head(const char *bucket, const char *key, struct stash_meta *meta);
 int stash_delete(const char *bucket, const char *key);
-int stash_list_prefix(const char *bucket, const char *prefix,
-                      const char *delimiter, size_t max_keys,
-                      const char *continuation_token,
-                      char ***keys, char ***prefixes, size_t *count,
-                      char **next_token);
 
 /* Multipart */
 int stash_multipart_init(const char *bucket, const char *key, char **upload_id);
