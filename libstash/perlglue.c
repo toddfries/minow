@@ -155,7 +155,7 @@ static XS(xs_head)
 {
 	dXSARGS;
 	struct stash_meta meta;
-	char hex[33];
+	char hex[40];
 	int rc;
 
 	if (items != 2)
@@ -165,8 +165,17 @@ static XS(xs_head)
 	if (rc != STASH_OK)
 		XSRETURN_EMPTY;
 	hex[0] = '\0';
-	if (meta.etag_len == 16)
+	if (meta.etag_len == 16) {
 		hex16(meta.etag, hex);
+	} else if (meta.etag_len == 18) {
+		/* multipart: 16 digest bytes + part count (uint16 LE) */
+		size_t hl;
+
+		hex16(meta.etag, hex);
+		hl = strlen(hex);
+		snprintf(hex + hl, sizeof hex - hl, "-%u",
+		    (unsigned)meta.etag[16] | ((unsigned)meta.etag[17] << 8));
+	}
 	EXTEND(SP, 3);
 	ST(0) = sv_2mortal(newSVuv((UV)meta.size));
 	ST(1) = sv_2mortal(newSVuv((UV)meta.mtime));

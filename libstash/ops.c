@@ -862,6 +862,8 @@ int stash_multipart_complete(const char *bucket, const char *key,
         return STASH_ERR_NOMEM;
     }
     
+    /* S3 multipart ETag: MD5 of the concatenated binary part MD5s, plus
+     * "-<part count>". md5 below is over the part digests, not the data. */
     MD5_CTX md5;
     unsigned char dig[MD5_DIGEST_LENGTH];
     MD5_Init(&md5);
@@ -885,6 +887,9 @@ int stash_multipart_complete(const char *bucket, const char *key,
             return STASH_ERR_NOTFOUND;
         }
         
+        MD5_CTX pmd5;
+        unsigned char pdig[MD5_DIGEST_LENGTH];
+        MD5_Init(&pmd5);
         while (1) {
             ssize_t n = read(in_fd, buf->data, buf->cap);
             if (n < 0 && errno == EINTR) continue;
@@ -898,10 +903,12 @@ int stash_multipart_complete(const char *bucket, const char *key,
                 unlink(tmp_path);
                 return STASH_ERR_IO;
             }
-            MD5_Update(&md5, buf->data, (size_t)n);
+            MD5_Update(&pmd5, buf->data, (size_t)n);
             offset += n;
         }
         close(in_fd);
+        MD5_Final(pdig, &pmd5);
+        MD5_Update(&md5, pdig, sizeof pdig);
     }
     
     stash_buf_release(buf);
@@ -922,8 +929,13 @@ int stash_multipart_complete(const char *bucket, const char *key,
         m.size = (uint64_t)offset;
         m.mtime = (uint64_t)time(NULL);
         MD5_Final(dig, &md5);
+        /* Stored as the 16 digest bytes plus the part count (uint16 LE);
+         * etag_len 18 marks a multipart ETag ("<hex>-<count>"). A plain
+         * object has etag_len 16. */
         memcpy(m.etag, dig, MD5_DIGEST_LENGTH);
-        m.etag_len = MD5_DIGEST_LENGTH;
+        m.etag[MD5_DIGEST_LENGTH] = (uint8_t)(part_count & 0xff);
+        m.etag[MD5_DIGEST_LENGTH + 1] = (uint8_t)((part_count >> 8) & 0xff);
+        m.etag_len = MD5_DIGEST_LENGTH + 2;
         mn = snprintf(meta_path, sizeof meta_path, "%s.meta", obj_path);
         if (mn < 0 || (size_t)mn >= sizeof meta_path)
             return STASH_ERR_IO;

@@ -197,6 +197,9 @@ int stash_multipart_complete(const char *bucket, const char *key,
 int stash_multipart_abort(const char *bucket, const char *key,
                           const char *upload_id);
 /* payload_hash covers the request XML (xml_len bytes) read from fd. */
+/* The object's ETag is the S3 multipart form: hex MD5 of the
+ * concatenated binary part MD5s, "-", part count. In the .meta it is
+ * 18 etag bytes (16 digest + uint16 LE count) instead of 16. */
 int stash_multipart_complete_fd(const char *bucket, const char *key,
                                 const char *upload_id, int fd, size_t xml_len,
                                 const char *payload_hash);

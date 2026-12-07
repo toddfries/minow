@@ -302,10 +302,16 @@ sub do_mpu_complete {
         mpu_fail($cfd, $rc);
         return;
     }
+    # The ETag is the one HEAD and GET return for the finished object.
+    my (undef, undef, $etag) = Stash::head($bucket, $key);
+    if (!defined $etag || $etag eq "") {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         . "<CompleteMultipartUploadResult>"
         . "<Bucket>$bucket</Bucket><Key>$key</Key>"
-        . "<ETag>\"complete\"</ETag>"
+        . "<ETag>&quot;$etag&quot;</ETag>"
         . "</CompleteMultipartUploadResult>\n";
     Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
 }
