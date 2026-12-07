@@ -317,8 +317,131 @@ void test_reserved_keys(void) {
     printf("Reserved key test passed\n");
 }
 
+/* DeleteBucket (stash_rmbucket). Class of bug: a bucket that still holds
+ * objects or in-progress multipart uploads gets removed, or a bucket that
+ * is empty except for leftover empty directories cannot be removed. */
+static void
+mkpath(const char *p, int is_dir)
+{
+    char cmd[1400];
+
+    if (is_dir)
+        snprintf(cmd, sizeof cmd, "mkdir -p '%s'", p);
+    else
+        snprintf(cmd, sizeof cmd, "mkdir -p \"$(dirname '%s')\" && : > '%s'",
+            p, p);
+    assert(system(cmd) == 0);
+}
+
+static int
+path_exists(const char *p)
+{
+    struct stat st;
+    return lstat(p, &st) == 0;
+}
+
+void test_rmbucket(void) {
+    char base[] = "/tmp/minow-rmbucket-XXXXXX";
+    char disks[1200], p[1300];
+
+    assert(mkdtemp(base) != NULL);
+    snprintf(disks, sizeof disks, "%s/d0:%s/d1", base, base);
+    snprintf(p, sizeof p, "mkdir -p '%s/d0' '%s/d1'", base, base);
+    assert(system(p) == 0);
+    assert(stash_init_args(disks, 65536, 16, 0) == STASH_OK);
+
+    /* empty bucket on both disks */
+    assert(stash_mkbucket("empty") == STASH_OK);
+    assert(stash_rmbucket("empty") == STASH_OK);
+    snprintf(p, sizeof p, "%s/d0/empty", base);
+    assert(!path_exists(p));
+    snprintf(p, sizeof p, "%s/d1/empty", base);
+    assert(!path_exists(p));
+
+    /* missing bucket */
+    assert(stash_rmbucket("empty") == STASH_ERR_NOTFOUND);
+    assert(stash_rmbucket("nosuch") == STASH_ERR_NOTFOUND);
+
+    /* bad names */
+    assert(stash_rmbucket("") == STASH_ERR_INVAL);
+    assert(stash_rmbucket(".") == STASH_ERR_INVAL);
+    assert(stash_rmbucket("..") == STASH_ERR_INVAL);
+    assert(stash_rmbucket("a/b") == STASH_ERR_INVAL);
+
+    /* leftover empty directories from a deleted nested key: still empty */
+    snprintf(p, sizeof p, "%s/d0/nested/a/b", base);
+    mkpath(p, 1);
+    snprintf(p, sizeof p, "%s/d1/nested/a", base);
+    mkpath(p, 1);
+    assert(stash_rmbucket("nested") == STASH_OK);
+    snprintf(p, sizeof p, "%s/d0/nested", base);
+    assert(!path_exists(p));
+
+    /* empty .multipart directory: still empty */
+    snprintf(p, sizeof p, "%s/d0/mpempty/.multipart", base);
+    mkpath(p, 1);
+    assert(stash_rmbucket("mpempty") == STASH_OK);
+
+    /* object on the primary */
+    snprintf(p, sizeof p, "%s/d0/obj/k", base);
+    mkpath(p, 0);
+    assert(stash_rmbucket("obj") == STASH_ERR_EXISTS);
+    snprintf(p, sizeof p, "%s/d0/obj/k", base);
+    assert(path_exists(p));
+
+    /* object only on the mirror */
+    snprintf(p, sizeof p, "%s/d0/mirror", base);
+    mkpath(p, 1);
+    snprintf(p, sizeof p, "%s/d1/mirror/k.meta", base);
+    mkpath(p, 0);
+    assert(stash_rmbucket("mirror") == STASH_ERR_EXISTS);
+    snprintf(p, sizeof p, "%s/d1/mirror/k.meta", base);
+    assert(path_exists(p));
+
+    /* nested object a/b/c */
+    snprintf(p, sizeof p, "%s/d0/deep/a/b/c", base);
+    mkpath(p, 0);
+    assert(stash_rmbucket("deep") == STASH_ERR_EXISTS);
+
+    /* in-progress multipart upload with no parts yet */
+    snprintf(p, sizeof p, "%s/d0/mpu/.multipart/upload-1", base);
+    mkpath(p, 1);
+    assert(stash_rmbucket("mpu") == STASH_ERR_EXISTS);
+    snprintf(p, sizeof p, "%s/d0/mpu/.multipart/upload-1", base);
+    assert(path_exists(p));
+
+    /* symlink inside a bucket counts as content; its target is untouched */
+    snprintf(p, sizeof p, "%s/d0/lnk", base);
+    mkpath(p, 1);
+    snprintf(p, sizeof p, "%s/d0/lnk/dangling", base);
+    assert(symlink("/nonexistent-minow-target", p) == 0);
+    assert(stash_rmbucket("lnk") == STASH_ERR_EXISTS);
+
+    /* bucket path that is a symlink, not a directory: refused */
+    snprintf(p, sizeof p, "%s/d0/sl", base);
+    assert(symlink(base, p) == 0);
+    assert(stash_rmbucket("sl") == STASH_ERR_INVAL);
+    assert(path_exists(p));
+
+    /* bucket that exists only on the mirror is still a bucket */
+    snprintf(p, sizeof p, "%s/d1/monly", base);
+    mkpath(p, 1);
+    assert(stash_rmbucket("monly") == STASH_OK);
+    snprintf(p, sizeof p, "%s/d1/monly", base);
+    assert(!path_exists(p));
+
+    stash_fini();
+    {
+        char cmd[700];
+        snprintf(cmd, sizeof cmd, "rm -rf '%s'", base);
+        (void)system(cmd);
+    }
+    printf("rmbucket test passed\n");
+}
+
 int main() {
-    test_crc64();
+    test_crc64();    test_rmbucket();
+
     test_xxh3();
     test_meta_serialize();
     test_sigv4();
