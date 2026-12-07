@@ -698,6 +698,7 @@ int stash_list_prefix(const char *bucket, const char *prefix,
 
 /* Multipart operations */
 int stash_multipart_init(const char *bucket, const char *key, char **upload_id) {
+    static unsigned mpu_seq;
     char mp_dir[1024];
     int n;
 
@@ -708,7 +709,10 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
     *upload_id = malloc(64);
     if (*upload_id == NULL)
         return STASH_ERR_NOMEM;
-    snprintf(*upload_id, 64, "upload-%d-%lld", getpid(), (long long)time(NULL));
+    /* pid+time alone repeats for two uploads started in the same second
+     * (rclone runs several at once); they then shared one directory. */
+    snprintf(*upload_id, 64, "upload-%d-%lld-%u", getpid(),
+        (long long)time(NULL), mpu_seq++);
     
     /* Create multipart directory */
     n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart", disk_of(0), bucket);
