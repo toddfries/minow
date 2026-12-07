@@ -129,6 +129,23 @@ key_ok(const char *key)
     return 1;
 }
 
+/* Upload ids come from the client's query string and become a directory
+ * name under .multipart/. Only the characters objd itself generates. */
+static int
+upload_id_ok(const char *id)
+{
+    const unsigned char *p;
+
+    if (id == NULL || id[0] == '\0' || strlen(id) > 128)
+        return 0;
+    for (p = (const unsigned char *)id; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
+            return 0;
+    }
+    return 1;
+}
+
 static int
 make_obj_path(char *buf, size_t buflen, const char *bucket, const char *key)
 {
@@ -681,29 +698,48 @@ int stash_list_prefix(const char *bucket, const char *prefix,
 
 /* Multipart operations */
 int stash_multipart_init(const char *bucket, const char *key, char **upload_id) {
-    (void)key;
+    char mp_dir[1024];
+    int n;
+
+    *upload_id = NULL;
+    if (!bucket_ok(bucket) || !key_ok(key))
+        return STASH_ERR_INVAL;
     /* Generate upload ID */
     *upload_id = malloc(64);
+    if (*upload_id == NULL)
+        return STASH_ERR_NOMEM;
     snprintf(*upload_id, 64, "upload-%d-%lld", getpid(), (long long)time(NULL));
     
     /* Create multipart directory */
-    char mp_dir[1024];
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart", disk_of(0), bucket);
+    n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart", disk_of(0), bucket);
+    if (n < 0 || (size_t)n >= sizeof(mp_dir))
+        goto bad;
     mkdir(mp_dir, 0755);
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", disk_of(0), bucket, *upload_id);
+    n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", disk_of(0), bucket, *upload_id);
+    if (n < 0 || (size_t)n >= sizeof(mp_dir))
+        goto bad;
     if (mkdir(mp_dir, 0755) < 0 && errno != EEXIST)
-        return STASH_ERR_IO;
+        goto bad;
     
     return STASH_OK;
+bad:
+    free(*upload_id);
+    *upload_id = NULL;
+    return STASH_ERR_IO;
 }
 
 int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
                              const struct stash_meta *meta) {
-    (void)key;
     (void)meta;
     char part_path[1024];
-    stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket, key, upload_id, part_number);
+
+    if (!bucket_ok(bucket) || !key_ok(key) || !upload_id_ok(upload_id) ||
+        part_number < 1 || part_number > 10000)
+        return STASH_ERR_INVAL;
+    if (stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket,
+        key, upload_id, part_number) != 0)
+        return STASH_ERR_INVAL;
 
     int out_fd = open(part_path, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (out_fd < 0) return STASH_ERR_IO;
@@ -753,10 +789,15 @@ int stash_multipart_complete(const char *bucket, const char *key,
     (void)part_etags;
     /* Concatenate parts */
     char obj_path[1024];
-    snprintf(obj_path, sizeof(obj_path), "%s/%s/%s", disk_of(disk_index(key)), bucket, key);
+
+    if (!upload_id_ok(upload_id) || part_count < 1 ||
+        make_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
+        return STASH_ERR_INVAL;
     
-    char tmp_path[1024];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", obj_path, getpid());
+    char tmp_path[1100];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", obj_path, getpid())
+        >= (int)sizeof(tmp_path))
+        return STASH_ERR_INVAL;
     
     if (mkdir_parents(obj_path) != 0)
         return STASH_ERR_IO;
@@ -775,7 +816,14 @@ int stash_multipart_complete(const char *bucket, const char *key,
     off_t offset = 0;
     for (int i = 0; i < part_count; i++) {
         char part_path[1024];
-        stash_multipart_path(part_path, sizeof(part_path), disk_of(0), bucket, key, upload_id, part_numbers[i]);
+        if (part_numbers[i] < 1 || part_numbers[i] > 10000 ||
+            stash_multipart_path(part_path, sizeof(part_path), disk_of(0),
+            bucket, key, upload_id, part_numbers[i]) != 0) {
+            stash_buf_release(buf);
+            close(out_fd);
+            unlink(tmp_path);
+            return STASH_ERR_INVAL;
+        }
         
         int in_fd = open(part_path, O_RDONLY);
         if (in_fd < 0) {
@@ -840,9 +888,15 @@ int stash_multipart_abort(const char *bucket, const char *key,
     char mp_dir[1024];
     DIR *dir;
     struct dirent *ent;
+    int n;
+
     (void)key;
-    snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s",
+    if (!bucket_ok(bucket) || !upload_id_ok(upload_id))
+        return STASH_ERR_INVAL;
+    n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s",
         disk_of(0), bucket, upload_id);
+    if (n < 0 || (size_t)n >= sizeof(mp_dir))
+        return STASH_ERR_INVAL;
     dir = opendir(mp_dir);
     if (dir) {
         while ((ent = readdir(dir)) != NULL) {
