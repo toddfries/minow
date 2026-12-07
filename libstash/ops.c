@@ -858,8 +858,11 @@ int stash_multipart_complete(const char *bucket, const char *key,
         
         while (1) {
             ssize_t n = read(in_fd, buf->data, buf->cap);
-            if (n <= 0) break;
-            if (stash_pwrite_full(out_fd, buf->data, n, offset) != 0) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 0) break;
+            /* A read error used to end the part quietly and splice a
+             * short object together. */
+            if (n < 0 || stash_pwrite_full(out_fd, buf->data, n, offset) != 0) {
                 stash_buf_release(buf);
                 close(in_fd);
                 close(out_fd);
@@ -902,6 +905,25 @@ int stash_multipart_complete(const char *bucket, const char *key,
             return STASH_ERR_IO;
         }
         close(mfd);
+        /* put_fd mirrors every object to the other disk; complete did
+         * not, so a multipart object existed on one disk only. */
+        if (g_ndisks == 2) {
+            char mirror[1024], mm[1100];
+            int other = 1 - disk_index(key);
+            int k = snprintf(mirror, sizeof mirror, "%s/%s/%s",
+                disk_of(other), bucket, key);
+            if (k < 0 || (size_t)k >= sizeof mirror)
+                return STASH_ERR_IO;
+            k = snprintf(mm, sizeof mm, "%s.meta", mirror);
+            if (k < 0 || (size_t)k >= sizeof mm)
+                return STASH_ERR_IO;
+            if (copy_file(obj_path, mirror) != 0 ||
+                copy_file(meta_path, mm) != 0) {
+                unlink(mirror);
+                unlink(mm);
+                return STASH_ERR_IO;
+            }
+        }
     }
     return STASH_OK;
 }
