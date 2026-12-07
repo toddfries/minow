@@ -193,9 +193,15 @@ sub reload_config {
 sub drop_privs {
     my ($user) = @_;
     my @pw = getpwnam($user) or die "User $user not found";
+    # Supplementary groups first; setgid and setuid leave root's groups.
+    $) = "$pw[3] $pw[3]";
+    {
+        my @g = split ' ', $);
+        shift @g;
+        die "setgroups: $!" if grep { $_ != $pw[3] } @g;
+    }
     setgid($pw[3]) or die "setgid: $!";
     setuid($pw[2]) or die "setuid: $!";
-    $) = $pw[3]; $> = $pw[2];
     print "Dropped privileges to $user\n";
 }
 

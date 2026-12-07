@@ -39,6 +39,15 @@ my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
 # Drop privileges
 my $user = $cfg{user} // "todd";
 my @pw = getpwnam($user) or die "User $user not found";
+# Supplementary groups first. The daemon starts as root and still carries
+# root's groups (wheel, ...) until setgroups replaces them; setgid and
+# setuid alone leave them in place. Then gid, then uid.
+$) = "$pw[3] $pw[3]";
+{
+    my @g = split ' ', $);
+    shift @g;
+    die "setgroups: $!" if grep { $_ != $pw[3] } @g;
+}
 setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
