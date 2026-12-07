@@ -17,7 +17,7 @@
 
 .include <bsd.own.mk>
 
-SUBDIR= libstash parent net acl storage log stashctl-dir
+SUBDIR= libstash parent net acl storage log stashctl-dir minowctl-dir
 
 .include <bsd.subdir.mk>
 
