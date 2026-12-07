@@ -150,6 +150,9 @@ sub serve {
     } elsif ($method eq "LIST") {
         my $max = $headers{"x-stash-max-keys"};
         $max = 1000 if !defined $max || $max !~ /^\d+$/;
+        # The XS layer takes an int: 4294967296 would wrap to 0, which now
+        # means "empty page". Anything over the S3 cap is the cap.
+        $max = 1000 if $max > 1000;
         my $lrc = Stash::http_list($cfd, $bucket,
             $headers{"x-stash-prefix"} // "",
             $headers{"x-stash-delimiter"} // "",

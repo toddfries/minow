@@ -292,7 +292,9 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 		delimiter = "";
 	if (continuation == NULL)
 		continuation = "";
-	if (max_keys <= 0 || max_keys > 1000)
+	/* max-keys=0 asks for an empty page (S3: no keys, not truncated).
+	 * Only a negative or oversize value falls back to 1000. */
+	if (max_keys < 0 || max_keys > 1000)
 		max_keys = 1000;
 	if (stash_bucket_dir(dirpath, sizeof dirpath, bucket) != 0)
 		return stash_http_simple(fd, 400, "Bad Request", "", "", 0);
@@ -341,7 +343,7 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 		goto done;
 	}
 
-	for (i = start; i < n; i++) {
+	for (i = start; max_keys > 0 && i < n; i++) {
 		if ((int)shown >= max_keys) {
 			truncated = 1;
 			break;
