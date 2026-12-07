@@ -253,6 +253,13 @@ void test_reserved_keys(void) {
     assert(stash_multipart_init("b", "x.meta", &id) == STASH_ERR_INVAL);
     assert(id == NULL);
     assert(stash_multipart_init("b", "x.tmp.y", &id) == STASH_ERR_INVAL);
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "x.META", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    fd = empty_pipe();
+    assert(stash_put_fd("b", "dir/x.Tmp.1", fd, &m, NULL) == STASH_ERR_INVAL);
+    close(fd);
+    assert(stash_multipart_init("b", "y.Meta", &id) == STASH_ERR_INVAL);
 
     /* A normal key still writes. */
     {

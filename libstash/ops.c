@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <time.h>
 #include <stdio.h>
+#include <strings.h>
 #include <libgen.h>
 #include <openssl/md5.h>
 #include <openssl/sha.h>
@@ -136,10 +137,14 @@ key_reserved(const char *key)
     base = strrchr(key, '/');
     base = base ? base + 1 : key;
     n = strlen(base);
-    if (n >= 5 && strcmp(base + n - 5, ".meta") == 0)
+    /* Case-insensitive: on a case-folding filesystem (msdosfs, an
+     * NFS export of one) a.META is the same file as a.meta. */
+    if (n >= 5 && strncasecmp(base + n - 5, ".meta", 5) == 0)
         return 1;
-    if (strstr(base, ".tmp.") != NULL)
-        return 1;
+    for (; *base != '\0'; base++) {
+        if (strncasecmp(base, ".tmp.", 5) == 0)
+            return 1;
+    }
     return 0;
 }
 
