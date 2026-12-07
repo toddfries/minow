@@ -102,8 +102,14 @@ my $sel = IO::Select->new($server, \*STDIN);
 # Auth replies are tagged "A". The client fd stays open, off select,
 # until acl answers. Storage then owns the fd. Bytes never sit in a scalar.
 my @pending_auth;
+# Header bytes are read incrementally so one slow client cannot stall
+# accept or other connections. Deadline is 30s from accept, total.
+use constant HDR_TIMEOUT => 30;
+use constant HDR_MAX => 8192;
+my %pending_hdr;    # fileno => { sock, buf, start }
 
 while (1) {
+    expire_header_waits($sel);
     my @ready = $sel->can_read(1);
     for my $fh (@ready) {
         if (fileno($fh) == fileno($server)) {
@@ -112,16 +118,73 @@ while (1) {
             # Set per client; do not rely on the listener passing it on.
             setsockopt($client, IPPROTO_TCP, TCP_NODELAY, 1)
                 or print STDERR "net: TCP_NODELAY on client: $!\n";
+            # Non-blocking so a short header read returns to select.
+            $client->blocking(0);
+            $pending_hdr{fileno($client)} = {
+                sock => $client,
+                buf => "",
+                start => time(),
+            };
             $sel->add($client);
         } elsif (fileno($fh) == fileno(STDIN)) {
             drain_parent();
         } else {
-            my $hdr = Stash::read_headers(fileno($fh));
-            if (!defined $hdr) {
-                finish_client($sel, $fh);
-                next;
+            read_more_headers($sel, $fh);
+        }
+    }
+}
+
+# 408 and close any client whose headers have not finished in 30s.
+sub expire_header_waits {
+    my ($sel) = @_;
+    my $now = time();
+    for my $fn (keys %pending_hdr) {
+        my $st = $pending_hdr{$fn};
+        next if $now - $st->{start} < HDR_TIMEOUT;
+        send_error($st->{sock}, 408, "Request Timeout");
+        finish_client($sel, $st->{sock});
+    }
+}
+
+# One byte at a time so a body that shared the packet stays in the kernel.
+# Returns to the event loop on EAGAIN. 431 if the headers exceed HDR_MAX.
+sub read_more_headers {
+    my ($sel, $sock) = @_;
+    my $fn = fileno($sock);
+    my $st = $pending_hdr{$fn};
+    if (!$st) {
+        finish_client($sel, $sock);
+        return;
+    }
+    while (1) {
+        my $n = sysread($sock, my $byte, 1);
+        if (!defined $n) {
+            return if $!{EINTR} || $!{EAGAIN} || $!{EWOULDBLOCK};
+            finish_client($sel, $sock);
+            return;
+        }
+        if ($n == 0) {
+            finish_client($sel, $sock);
+            return;
+        }
+        $st->{buf} .= $byte;
+        if (length($st->{buf}) >= 4 && $st->{buf} =~ /\r\n\r\n\z/) {
+            if (length($st->{buf}) > HDR_MAX) {
+                send_error($sock, 431, "Request Header Fields Too Large");
+                finish_client($sel, $sock);
+                return;
             }
-            handle_request($sel, $fh, $hdr);
+            my $hdr = $st->{buf};
+            delete $pending_hdr{$fn};
+            # Storage and the 100-continue write use blocking I/O.
+            $sock->blocking(1);
+            handle_request($sel, $sock, $hdr);
+            return;
+        }
+        if (length($st->{buf}) >= HDR_MAX) {
+            send_error($sock, 431, "Request Header Fields Too Large");
+            finish_client($sel, $sock);
+            return;
         }
     }
 }
@@ -383,6 +446,8 @@ sub send_error {
 
 sub finish_client {
     my ($sel, $sock) = @_;
-    $sel->remove($sock) if $sel->exists($sock);
+    my $fn = eval { fileno($sock) };
+    delete $pending_hdr{$fn} if defined $fn;
+    $sel->remove($sock) if $sel && $sel->exists($sock);
     close $sock;
 }
