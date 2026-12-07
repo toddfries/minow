@@ -30,7 +30,7 @@ BEGIN {
     }
 }
 use Stash;
-use IO::Socket::INET;
+use IO::Socket::IP;
 use IO::Select;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(setuid setgid getpwnam);
@@ -60,16 +60,20 @@ setgid($pw[3]) or die "setgid: $!";
 setuid($pw[2]) or die "setuid: $!";
 
 my $listen_addr = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
-my ($host, $port) = split /:/, $listen_addr;
+# Accept host:port, [v6]:port, or a bare v6 literal ending in :port.
+my ($host, $port) =
+    $listen_addr =~ /^\[([^\]]+)\]:(\d+)$/ ? ($1, $2) :
+    $listen_addr =~ /^(.*):(\d+)$/          ? ($1, $2) :
+    die "net: bad OBJD_LISTEN '$listen_addr'\n";
 
-my $server = IO::Socket::INET->new(
+my $server = IO::Socket::IP->new(
     LocalHost => $host,
     LocalPort => $port,
     Proto => 'tcp',
     Listen => 128,
     ReuseAddr => 1,
     ReusePort => 1,
-) or die "listen: $!";
+) or die "listen $listen_addr: $@\n";
 
 $server->sockopt(TCP_NODELAY, 1);
 print STDERR "net: listening on $listen_addr\n";
