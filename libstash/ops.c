@@ -209,54 +209,118 @@ find_obj_path(char *buf, size_t buflen, const char *bucket, const char *key)
     return -1;
 }
 
+/* Write src to dst.tmp.<pid>.<seq> in the same directory. Does not
+ * touch dst. On error the temp is unlinked. tmp is filled for rename. */
+static unsigned g_copy_seq;
+
 static int
-copy_file(const char *src, const char *dst)
+copy_to_tmp(const char *src, const char *dst, char *tmp, size_t tmplen)
 {
-    int in, out;
-    struct stash_buf *b;
+    int in = -1, out = -1, n;
+    struct stash_buf *b = NULL;
     off_t off = 0;
 
+    if (src == NULL || dst == NULL || tmp == NULL)
+        return -1;
     if (mkdir_parents(dst) != 0)
+        return -1;
+    n = snprintf(tmp, tmplen, "%s.tmp.%d.%u", dst, (int)getpid(), g_copy_seq++);
+    if (n < 0 || (size_t)n >= tmplen)
         return -1;
     in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0)
         return -1;
-    out = open(dst, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (out < 0) {
-        close(in);
-        return -1;
-    }
+    out = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (out < 0)
+        goto fail;
     b = stash_buf_acquire();
-    if (b == NULL) {
-        close(in);
-        close(out);
-        return -1;
-    }
+    if (b == NULL)
+        goto fail;
     for (;;) {
-        ssize_t n = read(in, b->data, b->cap);
-        if (n < 0) {
+        ssize_t r = read(in, b->data, b->cap);
+        if (r < 0) {
             if (errno == EINTR)
                 continue;
-            stash_buf_release(b);
-            close(in);
-            close(out);
-            return -1;
+            goto fail;
         }
-        if (n == 0)
+        if (r == 0)
             break;
-        if (stash_pwrite_full(out, b->data, (size_t)n, off) != 0) {
-            stash_buf_release(b);
-            close(in);
-            close(out);
-            return -1;
-        }
-        off += n;
+        if (stash_pwrite_full(out, b->data, (size_t)r, off) != 0)
+            goto fail;
+        off += r;
     }
     stash_buf_release(b);
+    b = NULL;
     if (g_cfg.fsync_data)
         fsync(out);
     close(in);
     close(out);
+    return 0;
+fail:
+    if (b != NULL)
+        stash_buf_release(b);
+    if (in >= 0)
+        close(in);
+    if (out >= 0)
+        close(out);
+    if (tmp[0] != '\0')
+        unlink(tmp);
+    tmp[0] = '\0';
+    return -1;
+}
+
+/* Atomic replace of one file: write a sibling temp, then rename. A
+ * failure leaves dst (the previous copy) in place. */
+static int
+copy_file(const char *src, const char *dst)
+{
+    char tmp[1200];
+
+    if (copy_to_tmp(src, dst, tmp, sizeof tmp) != 0)
+        return -1;
+    if (rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Copy object and .meta to the other disk. Both temps are written
+ * before either destination is renamed, so a failure unlinks only the
+ * temps and leaves the previous mirror files in place. */
+static int
+mirror_pair(const char *bucket, const char *key,
+            const char *obj_path, const char *meta_path)
+{
+    char mirror[1024], mm[1100], otmp[1200], mtmp[1200];
+    int other, n;
+
+    if (g_ndisks != 2)
+        return 0;
+    other = 1 - disk_index(key);
+    n = snprintf(mirror, sizeof mirror, "%s/%s/%s",
+        disk_of(other), bucket, key);
+    if (n < 0 || (size_t)n >= sizeof mirror)
+        return -1;
+    n = snprintf(mm, sizeof mm, "%s.meta", mirror);
+    if (n < 0 || (size_t)n >= sizeof mm)
+        return -1;
+    otmp[0] = mtmp[0] = '\0';
+    if (copy_to_tmp(obj_path, mirror, otmp, sizeof otmp) != 0)
+        return -1;
+    if (copy_to_tmp(meta_path, mm, mtmp, sizeof mtmp) != 0) {
+        unlink(otmp);
+        return -1;
+    }
+    if (rename(otmp, mirror) != 0) {
+        unlink(otmp);
+        unlink(mtmp);
+        return -1;
+    }
+    if (rename(mtmp, mm) != 0) {
+        unlink(mtmp);
+        return -1;
+    }
     return 0;
 }
 
@@ -542,22 +606,8 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         goto out;
     }
     meta_tmp[0] = '\0';
-    if (g_ndisks == 2) {
-        char mirror[1024], mm[1100];
-        int other = 1 - disk_index(key);
-        int mn = snprintf(mirror, sizeof mirror, "%s/%s/%s",
-            disk_of(other), bucket, key);
-        if (mn < 0 || (size_t)mn >= sizeof mirror)
-            return STASH_ERR_IO;
-        mn = snprintf(mm, sizeof mm, "%s.meta", mirror);
-        if (mn < 0 || (size_t)mn >= sizeof mm)
-            return STASH_ERR_IO;
-        if (copy_file(obj_path, mirror) != 0 || copy_file(meta_path, mm) != 0) {
-            unlink(mirror);
-            unlink(mm);
-            return STASH_ERR_IO;
-        }
-    }
+    if (mirror_pair(bucket, key, obj_path, meta_path) != 0)
+        return STASH_ERR_IO;
     *meta = m;
     return STASH_OK;
 
@@ -914,6 +964,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
     {
         struct stash_meta m;
         char meta_path[1100];
+        char meta_tmp[1200];
         int mfd, mn;
         memset(&m, 0, sizeof m);
         m.size = (uint64_t)offset;
@@ -924,33 +975,27 @@ int stash_multipart_complete(const char *bucket, const char *key,
         mn = snprintf(meta_path, sizeof meta_path, "%s.meta", obj_path);
         if (mn < 0 || (size_t)mn >= sizeof meta_path)
             return STASH_ERR_IO;
-        mfd = open(meta_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        mn = snprintf(meta_tmp, sizeof meta_tmp, "%s.tmp.%d.%u",
+            meta_path, (int)getpid(), g_copy_seq++);
+        if (mn < 0 || (size_t)mn >= sizeof meta_tmp)
+            return STASH_ERR_IO;
+        mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (mfd < 0)
             return STASH_ERR_IO;
         if (stash_meta_write(mfd, key, &m) != 0) {
             close(mfd);
+            unlink(meta_tmp);
             return STASH_ERR_IO;
         }
+        if (g_cfg.fsync_data)
+            fsync(mfd);
         close(mfd);
-        /* put_fd mirrors every object to the other disk; complete did
-         * not, so a multipart object existed on one disk only. */
-        if (g_ndisks == 2) {
-            char mirror[1024], mm[1100];
-            int other = 1 - disk_index(key);
-            int k = snprintf(mirror, sizeof mirror, "%s/%s/%s",
-                disk_of(other), bucket, key);
-            if (k < 0 || (size_t)k >= sizeof mirror)
-                return STASH_ERR_IO;
-            k = snprintf(mm, sizeof mm, "%s.meta", mirror);
-            if (k < 0 || (size_t)k >= sizeof mm)
-                return STASH_ERR_IO;
-            if (copy_file(obj_path, mirror) != 0 ||
-                copy_file(meta_path, mm) != 0) {
-                unlink(mirror);
-                unlink(mm);
-                return STASH_ERR_IO;
-            }
+        if (rename(meta_tmp, meta_path) != 0) {
+            unlink(meta_tmp);
+            return STASH_ERR_IO;
         }
+        if (mirror_pair(bucket, key, obj_path, meta_path) != 0)
+            return STASH_ERR_IO;
     }
     return STASH_OK;
 }
