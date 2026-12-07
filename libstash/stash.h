@@ -94,9 +94,6 @@ int stash_imsg_send(int sock, int type, const void *payload, size_t paylen,
 int stash_imsg_recv(int sock, int *type, void *buf, size_t cap,
                     size_t *paylen, int *passed_fd);
 
-/* Read request headers only. Bytes after the header stay in the socket. */
-int stash_read_http_headers(int fd, char *buf, size_t cap);
-
 /* HTTP response framing. extra is "Name: value\r\n" lines or empty. */
 int stash_http_header(int fd, int status, const char *reason,
                       uint64_t content_length, const char *extra);

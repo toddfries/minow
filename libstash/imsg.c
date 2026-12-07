@@ -245,30 +245,3 @@ stash_imsg_recv(int sock, int *type, void *buf, size_t cap, size_t *paylen,
 	*passed_fd = gotfd;
 	return 1;
 }
-
-/* One byte at a time: a body that shared the first packet stays in the kernel. */
-int
-stash_read_http_headers(int fd, char *buf, size_t cap)
-{
-	size_t n = 0;
-
-	if (fd < 0 || buf == NULL || cap < 5)
-		return -1;
-	while (n + 1 < cap) {
-		ssize_t r;
-
-		r = read(fd, buf + n, 1);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (r == 0)
-			return -1;
-		n++;
-		if (n >= 4 && buf[n - 4] == '\r' && buf[n - 3] == '\n' &&
-		    buf[n - 2] == '\r' && buf[n - 1] == '\n')
-			return (int)n;
-	}
-	return -1;
-}

@@ -110,27 +110,6 @@ static XS(xs_imsg_recv)
 	XSRETURN(3);
 }
 
-static XS(xs_read_headers)
-{
-	dXSARGS;
-	char *buf;
-	int n;
-
-	if (items != 1)
-		croak("Usage: Stash::read_headers(fd)");
-	buf = malloc(8192);
-	if (buf == NULL)
-		croak("out of memory");
-	n = stash_read_http_headers((int)SvIV(ST(0)), buf, 8192);
-	if (n < 0) {
-		free(buf);
-		XSRETURN_UNDEF;
-	}
-	ST(0) = sv_2mortal(newSVpvn(buf, (STRLEN)n));
-	free(buf);
-	XSRETURN(1);
-}
-
 static XS(xs_put)
 {
 	dXSARGS;
@@ -399,7 +378,6 @@ XS(boot_Stash)
 	newXS("Stash::init", xs_init, __FILE__);
 	newXS("Stash::imsg_send", xs_imsg_send, __FILE__);
 	newXS("Stash::imsg_recv", xs_imsg_recv, __FILE__);
-	newXS("Stash::read_headers", xs_read_headers, __FILE__);
 	newXS("Stash::put", xs_put, __FILE__);
 	newXS("Stash::head", xs_head, __FILE__);
 	newXS("Stash::get_sendfile", xs_get, __FILE__);
