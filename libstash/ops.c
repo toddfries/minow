@@ -745,35 +745,39 @@ int stash_multipart_put_part(const char *bucket, const char *key,
         key, upload_id, part_number) != 0)
         return STASH_ERR_INVAL;
 
-    int out_fd = open(part_path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    /* O_TRUNC, not O_EXCL: a client retries a failed part with the same
+     * number and the retry has to replace it. */
+    int out_fd = open(part_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (out_fd < 0) return STASH_ERR_IO;
     
     struct stash_buf *buf = stash_buf_acquire();
     if (!buf) {
         close(out_fd);
+        unlink(part_path);
         return STASH_ERR_NOMEM;
     }
     
     {
-        uint64_t want = meta && meta->size ? meta->size : (uint64_t)-1;
+        /* Exactly Content-Length bytes. Zero means an empty part, not
+         * "read until EOF" (that blocks on an open client socket). */
+        uint64_t want = meta ? meta->size : 0;
         uint64_t got = 0;
         off_t off = 0;
         while (got < want) {
             size_t chunk = buf->cap;
             ssize_t n;
-            if (want != (uint64_t)-1 && (uint64_t)chunk > want - got)
+            if ((uint64_t)chunk > want - got)
                 chunk = (size_t)(want - got);
             n = read(fd, buf->data, chunk);
-            if (n < 0) {
-                if (errno == EINTR)
-                    continue;
-                break;
-            }
-            if (n == 0)
-                break;
-            if (stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0 ||
+                stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
+                /* Short or failed body: do not leave a truncated part
+                 * that complete would splice into the object. */
                 stash_buf_release(buf);
                 close(out_fd);
+                unlink(part_path);
                 return STASH_ERR_IO;
             }
             off += n;
@@ -782,6 +786,8 @@ int stash_multipart_put_part(const char *bucket, const char *key,
     }
     
     stash_buf_release(buf);
+    if (g_cfg.fsync_data)
+        fsync(out_fd);
     close(out_fd);
     return STASH_OK;
 }
