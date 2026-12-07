@@ -228,17 +228,23 @@ sub handle_request {
     my ($path, $query) = split /\?/, $target, 2;
     $query //= "";
 
+    my ($bucket, $key);
     if ($path eq "/") {
-        send_error($sock, 501, "Not Implemented");
-        finish_client($sel, $sock);
-        return;
+        # ListBuckets is GET /. Other methods on the service root stay 501.
+        if ($method ne "GET") {
+            send_error($sock, 501, "Not Implemented");
+            finish_client($sel, $sock);
+            return;
+        }
+        ($bucket, $key) = ("", "");
+    } else {
+        if ($path !~ m{^/([^/]+)(?:/(.*))?$}) {
+            send_error($sock, 400, "Bad Request");
+            finish_client($sel, $sock);
+            return;
+        }
+        ($bucket, $key) = ($1, $2 // "");
     }
-    if ($path !~ m{^/([^/]+)(?:/(.*))?$}) {
-        send_error($sock, 400, "Bad Request");
-        finish_client($sel, $sock);
-        return;
-    }
-    my ($bucket, $key) = ($1, $2 // "");
     $bucket = url_decode($bucket);
     $key = url_decode($key);
     # %00 decodes to NUL after queue_auth's raw-path check would see it.
@@ -264,7 +270,10 @@ sub handle_request {
     my $part_number = query_param($query, "partNumber");
     my $op = $method;
     my $clen = "0";
-    if (query_has($query, "uploads") && $method eq "POST") {
+    if ($path eq "/") {
+        # Only GET / gets here; it is authenticated like every other op.
+        $op = "LISTBUCKETS";
+    } elsif (query_has($query, "uploads") && $method eq "POST") {
         $op = "MPU_INIT";
     } elsif ($upload_id ne "" && $part_number ne "" && $method eq "PUT") {
         $op = "MPU_PART";
@@ -285,6 +294,8 @@ sub handle_request {
             $headers->{"x-stash-token"} = $token;
         } elsif ($method eq "PUT") {
             $op = "MKBUCKET";
+        } elsif ($method eq "DELETE") {
+            $op = "RMBUCKET";
         } else {
             send_error($sock, 404, "Not Found");
             finish_client($sel, $sock);

@@ -126,7 +126,9 @@ sub route_message {
         my ($method) = split /\0/, $data, 2;
         if (defined $method && ($method eq "PUT" || $method eq "GET" ||
             $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST" ||
-            $method eq "MKBUCKET" || $method eq "MPU_INIT" ||
+            $method eq "MKBUCKET" || $method eq "RMBUCKET" ||
+            $method eq "LISTBUCKETS" ||
+            $method eq "MPU_INIT" ||
             $method eq "MPU_PART" || $method eq "MPU_COMPLETE" ||
             $method eq "MPU_ABORT")) {
             forward($children{storage}, 2, $data, $fd, "storage");

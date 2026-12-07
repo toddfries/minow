@@ -169,6 +169,7 @@ int stash_meta_read(int fd, char **key_out, struct stash_meta *meta);
 int stash_put_fd(const char *bucket, const char *key, int fd,
                  struct stash_meta *meta, const char *payload_hash);
 int stash_mkbucket(const char *bucket);
+int stash_rmbucket(const char *bucket);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,
                     int fsync_data);
 const char *stash_data_dir(void);

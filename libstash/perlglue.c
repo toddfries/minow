@@ -344,6 +344,17 @@ static XS(xs_mkbucket)
 	XSRETURN_IV(rc);
 }
 
+static XS(xs_rmbucket)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 1)
+		croak("Usage: Stash::rmbucket(bucket)");
+	rc = stash_rmbucket(SvPV_nolen(ST(0)));
+	XSRETURN_IV(rc);
+}
+
 static XS(xs_pledge)
 {
 	dXSARGS;
@@ -401,6 +412,7 @@ XS(boot_Stash)
 	newXS("Stash::http_simple", xs_http_simple, __FILE__);
 	newXS("Stash::http_list", xs_http_list, __FILE__);
 	newXS("Stash::mkbucket", xs_mkbucket, __FILE__);
+	newXS("Stash::rmbucket", xs_rmbucket, __FILE__);
 	newXS("Stash::mpu_init", xs_mpu_init, __FILE__);
 	newXS("Stash::mpu_part", xs_mpu_part, __FILE__);
 	newXS("Stash::mpu_complete", xs_mpu_complete, __FILE__);

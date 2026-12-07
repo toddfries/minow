@@ -46,6 +46,7 @@ use constant {
     STASH_ERR_INVAL => -1,
     STASH_ERR_SIGV4 => -4,
     STASH_ERR_NOTFOUND => -6,
+    STASH_ERR_EXISTS => -7,
 };
 
 my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
@@ -147,6 +148,10 @@ sub serve {
         do_head($cfd, $bucket, $key);
     } elsif ($method eq "DELETE") {
         do_delete($cfd, $bucket, $key);
+    } elsif ($method eq "RMBUCKET") {
+        do_rmbucket($cfd, $bucket);
+    } elsif ($method eq "LISTBUCKETS") {
+        do_list_buckets($cfd);
     } elsif ($method eq "LIST") {
         my $max = $headers{"x-stash-max-keys"};
         $max = 1000 if !defined $max || $max !~ /^\d+$/;
@@ -257,6 +262,95 @@ sub xml_escape {
     $s =~ s/</&lt;/g;
     $s =~ s/>/&gt;/g;
     return $s;
+}
+
+# Primary disk of OBJD_DATA_DIR ("a:b" is two disks), split the way
+# stash_init does: only a colon with text on both sides separates disks.
+sub primary_disk {
+    my ($dd) = @_;
+    if ($dd =~ /^([^:]+):.+$/) {
+        return $1;
+    }
+    return $dd;
+}
+
+# Same rule as bucket_ok() in libstash/ops.c: one path component, not
+# "." or "..", no control bytes, slash or backslash, at most 255 bytes.
+sub bucket_name_ok {
+    my ($s) = @_;
+    return 0 if !defined $s || $s eq "" || $s eq "." || $s eq "..";
+    return 0 if length($s) > 255;
+    return 0 if $s =~ /[\x00-\x1f\x7f\/\\]/;
+    return 1;
+}
+
+# GET / : ListBuckets. Only the primary disk is read; objects are
+# mirrored, so a bucket that exists only on the second disk is not a
+# bucket we serve from the primary. Dot entries (.multipart and other
+# internal dirs) and anything that is not a directory are skipped.
+sub do_list_buckets {
+    my ($cfd) = @_;
+    my $root = primary_disk($data_dir);
+    my @buckets;
+    my $dh;
+    if (!opendir($dh, $root)) {
+        print STDERR "storage: list buckets: opendir $root: $!\n";
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    while (defined(my $name = readdir($dh))) {
+        next if $name =~ /^\./;
+        next unless bucket_name_ok($name);
+        my @st = lstat("$root/$name");
+        next unless @st && -d _;
+        push @buckets, [ $name, $st[9] ];
+    }
+    closedir($dh);
+    @buckets = sort { $a->[0] cmp $b->[0] } @buckets;
+
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n"
+        . "  <Owner>\n    <ID>minow</ID>\n    <DisplayName>minow</DisplayName>\n  </Owner>\n"
+        . "  <Buckets>\n";
+    for my $b (@buckets) {
+        my $ts = strftime("%Y-%m-%dT%H:%M:%S.000Z", gmtime($b->[1]));
+        $xml .= "    <Bucket>\n      <Name>" . xml_escape($b->[0]) . "</Name>\n"
+            . "      <CreationDate>$ts</CreationDate>\n    </Bucket>\n";
+    }
+    $xml .= "  </Buckets>\n</ListAllMyBucketsResult>\n";
+    Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
+}
+
+# S3 error document. Codes are the S3 names clients match on.
+sub send_s3_error {
+    my ($cfd, $status, $reason, $code, $message, $bucket) = @_;
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<Error><Code>$code</Code><Message>$message</Message>"
+        . "<BucketName>" . xml_escape($bucket // "") . "</BucketName></Error>\n";
+    Stash::http_simple($cfd, $status, $reason,
+        "Content-Type: application/xml\r\n", $xml);
+}
+
+# DELETE /bucket. 204 when the empty bucket is gone from every disk,
+# 409 BucketNotEmpty if objects or multipart uploads remain,
+# 404 NoSuchBucket if it is on no disk.
+sub do_rmbucket {
+    my ($cfd, $bucket) = @_;
+    my $rc = Stash::rmbucket($bucket);
+    if (defined $rc && $rc == STASH_OK) {
+        Stash::http_simple($cfd, 204, "No Content", "", "");
+    } elsif (defined $rc && $rc == STASH_ERR_NOTFOUND) {
+        send_s3_error($cfd, 404, "Not Found", "NoSuchBucket",
+            "The specified bucket does not exist", $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_EXISTS) {
+        send_s3_error($cfd, 409, "Conflict", "BucketNotEmpty",
+            "The bucket you tried to delete is not empty", $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } else {
+        print STDERR "storage: rmbucket failed rc=" . ($rc // "undef") . "\n";
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    }
 }
 
 sub do_mpu_init {

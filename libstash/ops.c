@@ -472,6 +472,149 @@ stash_mkbucket(const char *bucket)
     return STASH_OK;
 }
 
+/*
+ * DeleteBucket helpers. A bucket directory tree is "empty" when it holds
+ * no regular files (objects, .meta, temps) and no multipart upload
+ * directories. Empty subdirectories do not count: S3 counts objects and
+ * in-progress multipart uploads only. in_multipart is set while walking
+ * inside .multipart, where every upload-id directory is an upload in
+ * progress even if it has no parts yet.
+ */
+static int
+bucket_tree_has_content(const char *dirpath, int in_multipart)
+{
+    DIR *dir;
+    struct dirent *ent;
+    int found = 0;
+
+    dir = opendir(dirpath);
+    if (dir == NULL)
+        return errno == ENOENT ? 0 : -1;
+    while (!found && (ent = readdir(dir)) != NULL) {
+        char path[1200];
+        struct stat st;
+        int n;
+
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        n = snprintf(path, sizeof path, "%s/%s", dirpath, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof path) {
+            found = -1;
+            break;
+        }
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT)
+                continue;
+            found = -1;
+            break;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            found = 1;
+        } else if (in_multipart) {
+            found = 1;
+        } else {
+            found = bucket_tree_has_content(path,
+                strcmp(ent->d_name, ".multipart") == 0);
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+/* Remove a directory tree that bucket_tree_has_content found empty.
+ * Missing is fine. Anything left that is not a directory is an error. */
+static int
+remove_empty_tree(const char *dirpath)
+{
+    DIR *dir;
+    struct dirent *ent;
+
+    dir = opendir(dirpath);
+    if (dir == NULL)
+        return errno == ENOENT ? 0 : -1;
+    while ((ent = readdir(dir)) != NULL) {
+        char path[1200];
+        struct stat st;
+        int n;
+
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        n = snprintf(path, sizeof path, "%s/%s", dirpath, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof path) {
+            closedir(dir);
+            return -1;
+        }
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT)
+                continue;
+            closedir(dir);
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode) || remove_empty_tree(path) != 0) {
+            closedir(dir);
+            return -1;
+        }
+    }
+    closedir(dir);
+    if (rmdir(dirpath) != 0 && errno != ENOENT)
+        return -1;
+    return 0;
+}
+
+/*
+ * DELETE /bucket. The bucket exists if its directory is on any disk.
+ * STASH_ERR_NOTFOUND: on no disk. STASH_ERR_EXISTS: objects or multipart
+ * uploads remain; nothing is removed. Disk 0 is removed first. A failure
+ * to remove the copy on another disk is STASH_ERR_IO, as a failed mirror
+ * write is for PUT.
+ */
+int
+stash_rmbucket(const char *bucket)
+{
+    int nd = g_ndisks > 0 ? g_ndisks : 1;
+    int i, exists = 0;
+
+    if (!bucket_ok(bucket))
+        return STASH_ERR_INVAL;
+    for (i = 0; i < nd; i++) {
+        char path[1024];
+        struct stat st;
+        int n = snprintf(path, sizeof path, "%s/%s", disk_of(i), bucket);
+        int rc;
+
+        if (n < 0 || (size_t)n >= sizeof path)
+            return STASH_ERR_INVAL;
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT)
+                continue;
+            return STASH_ERR_IO;
+        }
+        if (!S_ISDIR(st.st_mode))
+            return STASH_ERR_INVAL;
+        exists = 1;
+        rc = bucket_tree_has_content(path, 0);
+        if (rc < 0)
+            return STASH_ERR_IO;
+        if (rc > 0)
+            return STASH_ERR_EXISTS;
+    }
+    if (!exists)
+        return STASH_ERR_NOTFOUND;
+    for (i = 0; i < nd; i++) {
+        char path[1024];
+        int n = snprintf(path, sizeof path, "%s/%s", disk_of(i), bucket);
+
+        if (n < 0 || (size_t)n >= sizeof path)
+            return STASH_ERR_INVAL;
+        if (remove_empty_tree(path) != 0) {
+            fprintf(stderr, "stash: rmbucket %s: cannot remove %s: %s\n",
+                bucket, path, strerror(errno));
+            return STASH_ERR_IO;
+        }
+    }
+    return STASH_OK;
+}
+
 /* PUT object from file descriptor. Reads exactly meta->size bytes. */
 int stash_put_fd(const char *bucket, const char *key, int fd,
                  struct stash_meta *meta, const char *payload_hash) {
