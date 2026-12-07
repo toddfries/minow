@@ -262,22 +262,6 @@ fail:
     return -1;
 }
 
-/* Atomic replace of one file: write a sibling temp, then rename. A
- * failure leaves dst (the previous copy) in place. */
-static int
-copy_file(const char *src, const char *dst)
-{
-    char tmp[1200];
-
-    if (copy_to_tmp(src, dst, tmp, sizeof tmp) != 0)
-        return -1;
-    if (rename(tmp, dst) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
-
 /* Copy object and .meta to the other disk. Both temps are written
  * before either destination is renamed, so a failure unlinks only the
  * temps and leaves the previous mirror files in place. */
