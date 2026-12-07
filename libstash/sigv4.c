@@ -440,11 +440,13 @@ int stash_sigv4_check_payload_hash(const char *payload_hash, size_t body_len) {
 	char hash[65];
 	char tmp[80];
 
-	/* Absent header: canonical request uses SHA256(""). Not a
-	 * mismatch by itself. UNSIGNED-PAYLOAD is never accepted.
+	/* Absent header: the canonical request then carries SHA256(""),
+	 * so the signature vouches only for an empty body. A body that
+	 * follows is not covered by it and put_fd has no digest to check
+	 * it against, so refuse.
 	 */
 	if (payload_hash == NULL || payload_hash[0] == '\0')
-		return STASH_OK;
+		return body_len == 0 ? STASH_OK : STASH_ERR_SIGV4;
 	if (trim_copy(payload_hash, tmp, sizeof tmp) != 0)
 		return STASH_ERR_SIGV4;
 	/* rclone streams the body and signs this token instead of a

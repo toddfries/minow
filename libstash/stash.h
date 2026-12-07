@@ -137,6 +137,8 @@ int stash_sigv4_canonical(const char *method, const char *path,
                           size_t *out_len);
 
 /* Header-only. body_len 0 must be the empty-payload hash.
+ * An absent hash with body_len > 0 is STASH_ERR_SIGV4: the signature
+ * then covers only SHA256(""), not the body.
  * A positive body_len is not compared to object bytes.
  */
 int stash_sigv4_check_payload_hash(const char *payload_hash, size_t body_len);
