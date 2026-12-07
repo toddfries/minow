@@ -154,6 +154,19 @@ key_writable(const char *key)
     return key_ok(key) && !key_reserved(key);
 }
 
+static void
+md5_hex(const unsigned char d[MD5_DIGEST_LENGTH], char out[33])
+{
+    static const char hexd[] = "0123456789abcdef";
+    int i;
+
+    for (i = 0; i < MD5_DIGEST_LENGTH; i++) {
+        out[i * 2] = hexd[d[i] >> 4];
+        out[i * 2 + 1] = hexd[d[i] & 0xf];
+    }
+    out[32] = '\0';
+}
+
 /* Upload ids come from the client's query string and become a directory
  * name under .multipart/. Only the characters objd itself generates. */
 static int
@@ -740,10 +753,15 @@ bad:
 int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
                              const struct stash_meta *meta,
-                             const char *payload_hash) {
+                             const char *payload_hash, char *etag_hex) {
     char part_path[1024];
     SHA256_CTX sha;
+    MD5_CTX pmd5;
     unsigned char shadig[SHA256_DIGEST_LENGTH];
+    unsigned char pdig[MD5_DIGEST_LENGTH];
+
+    if (etag_hex != NULL)
+        etag_hex[0] = '\0';
 
     if (!bucket_ok(bucket) || !key_writable(key) || !upload_id_ok(upload_id) ||
         part_number < 1 || part_number > 10000)
@@ -771,6 +789,7 @@ int stash_multipart_put_part(const char *bucket, const char *key,
         uint64_t got = 0;
         off_t off = 0;
         SHA256_Init(&sha);
+        MD5_Init(&pmd5);
         while (got < want) {
             size_t chunk = buf->cap;
             ssize_t n;
@@ -789,10 +808,12 @@ int stash_multipart_put_part(const char *bucket, const char *key,
                 return STASH_ERR_IO;
             }
             SHA256_Update(&sha, buf->data, (size_t)n);
+            MD5_Update(&pmd5, buf->data, (size_t)n);
             off += n;
             got += (uint64_t)n;
         }
         SHA256_Final(shadig, &sha);
+        MD5_Final(pdig, &pmd5);
     }
     
     stash_buf_release(buf);
@@ -807,6 +828,9 @@ int stash_multipart_put_part(const char *bucket, const char *key,
         unlink(part_path);
         return STASH_ERR_SIGV4;
     }
+    /* S3 part ETag: hex MD5 of the part bytes. */
+    if (etag_hex != NULL)
+        md5_hex(pdig, etag_hex);
     return STASH_OK;
 }
 

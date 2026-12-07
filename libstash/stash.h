@@ -183,11 +183,13 @@ int stash_delete(const char *bucket, const char *key);
 /* Multipart */
 int stash_multipart_init(const char *bucket, const char *key, char **upload_id);
 /* payload_hash as for stash_put_fd: a real hex digest that does not
- * match the part bytes is STASH_ERR_SIGV4 and the part is removed. */
+ * match the part bytes is STASH_ERR_SIGV4 and the part is removed.
+ * etag_hex (33 bytes, or NULL) gets the lowercase hex MD5 of the part,
+ * the S3 part ETag. */
 int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
                              const struct stash_meta *meta,
-                             const char *payload_hash);
+                             const char *payload_hash, char *etag_hex);
 int stash_multipart_complete(const char *bucket, const char *key,
                              const char *upload_id, int part_count,
                              const int *part_numbers,

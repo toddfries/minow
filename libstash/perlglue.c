@@ -278,7 +278,9 @@ static XS(xs_mpu_part)
 	int rc;
 
 	const char *ph = NULL;
+	char hex[33];
 
+	hex[0] = '\0';
 	if (items < 6 || items > 7)
 		croak("Usage: Stash::mpu_part(bucket, key, upload, part, fd, size, payload_hash=)");
 	memset(&meta, 0, sizeof(meta));
@@ -286,8 +288,12 @@ static XS(xs_mpu_part)
 	if (items >= 7 && SvOK(ST(6)) && SvCUR(ST(6)) > 0)
 		ph = SvPV_nolen(ST(6));
 	rc = stash_multipart_put_part(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
-	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta, ph);
-	XSRETURN_IV(rc);
+	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta, ph,
+	    hex);
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSViv(rc));
+	ST(1) = sv_2mortal(newSVpv(hex, 0));
+	XSRETURN(2);
 }
 
 static XS(xs_mpu_complete)

@@ -284,13 +284,13 @@ sub do_mpu_part {
         Stash::http_simple($cfd, 400, "Bad Request", "", "");
         return;
     }
-    my $rc = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd, $clen,
-        $headers->{"x-amz-content-sha256"} // "");
+    my ($rc, $etag) = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd,
+        $clen, $headers->{"x-amz-content-sha256"} // "");
     if (!defined $rc || $rc != STASH_OK) {
         mpu_fail($cfd, $rc);
         return;
     }
-    Stash::http_simple($cfd, 200, "OK", "ETag: \"part-$part\"\r\n", "");
+    Stash::http_simple($cfd, 200, "OK", "ETag: \"$etag\"\r\n", "");
 }
 
 sub do_mpu_complete {
