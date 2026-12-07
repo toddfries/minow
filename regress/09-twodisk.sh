@@ -18,7 +18,8 @@
 # /home/todd/minow. A mirror of each object is the first erasure step:
 # delete the primary copy and GET still returns the bytes.
 set -e
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 D0=/usr/obj/minow
 D1=/home/todd/minow
 rm -rf "$D0" "$D1"

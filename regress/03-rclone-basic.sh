@@ -20,7 +20,8 @@ set -e
 
 echo "=== Testing rclone basic operations ==="
 
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 
 rm -rf /tmp/minow_test /tmp/testdata /tmp/hello.out
 mkdir -p /tmp/minow_test

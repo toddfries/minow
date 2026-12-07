@@ -20,7 +20,8 @@ set -e
 
 echo "=== Testing imsg protocol ==="
 
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 
 # Start objd in background
 OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &

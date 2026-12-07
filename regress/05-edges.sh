@@ -15,7 +15,8 @@
 
 # Awkward keys, list paging, and a two-part multipart upload.
 set -e
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 HOST=127.0.0.1:19076
 rm -rf /tmp/minow_edges
 mkdir -p /tmp/minow_edges

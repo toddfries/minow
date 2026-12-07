@@ -20,7 +20,8 @@ set -e
 
 echo "=== Testing build ==="
 
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 
 # Check binaries exist in their respective obj/ subdirectories
 test -x parent/obj/objd

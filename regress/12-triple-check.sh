@@ -15,7 +15,8 @@
 
 # Not part of `make regress` (that would recurse). Run the suite three times.
 set -e
-cd /home/todd/git/sw/minow
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
 make -C libstash
 make -C acl
 make -C parent
