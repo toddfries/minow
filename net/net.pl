@@ -75,7 +75,10 @@ my $server = IO::Socket::IP->new(
     ReusePort => 1,
 ) or die "listen $listen_addr: $@\n";
 
-$server->sockopt(TCP_NODELAY, 1);
+# IO::Socket's sockopt() sets SOL_SOCKET level options, so TCP_NODELAY
+# there became SO_DEBUG on OpenBSD. It needs the IPPROTO_TCP level.
+setsockopt($server, IPPROTO_TCP, TCP_NODELAY, 1)
+    or print STDERR "net: TCP_NODELAY on listener: $!\n";
 print STDERR "net: listening on $listen_addr\n";
 Stash::pledge("stdio inet unix sendfd recvfd") == 0
     or die "net: pledge: $!";
@@ -97,7 +100,9 @@ while (1) {
         if (fileno($fh) == fileno($server)) {
             my $client = $server->accept();
             next unless $client;
-            $client->sockopt(TCP_NODELAY, 1);
+            # Set per client; do not rely on the listener passing it on.
+            setsockopt($client, IPPROTO_TCP, TCP_NODELAY, 1)
+                or print STDERR "net: TCP_NODELAY on client: $!\n";
             $sel->add($client);
         } elsif (fileno($fh) == fileno(STDIN)) {
             drain_parent();
