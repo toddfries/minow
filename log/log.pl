@@ -34,7 +34,7 @@ my $config = "";
     # Format: len:4, type:1, payload...
     $config = substr($data, 1);
 }
-my %cfg = map { split /=/ } grep { /=/ } split /\0/, $config;
+my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
 # Drop privileges
 my $user = $cfg{user} // "todd";
