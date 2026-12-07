@@ -50,6 +50,11 @@ my $config = "";
 }
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
+# Read the credentials while still root: /etc/minow.conf is 0600 root.
+# This has to come before the privilege drop below.
+my $conf_path = $ENV{OBJD_CONF} // "/etc/minow.conf";
+my %credentials = load_conf($conf_path);
+
 my $user = $cfg{user} // "todd";
 my @pw = getpwnam($user) or die "User $user not found";
 # Supplementary groups first. The daemon starts as root and still carries
@@ -66,10 +71,8 @@ setuid($pw[2]) or die "setuid: $!";
 
 print STDERR "acl: started\n";
 
-# Access key selects the secret. Unknown keys never reach HMAC.
-my %credentials = (
-    'minow' => 'change-me',
-);
+# %credentials (access key -> secret) comes from load_conf above.
+# Unknown keys never reach HMAC. With none loaded every request is denied.
 
 # FFI::Platypus is not installed. This .so is the libstash binding.
 load_sigv4();
@@ -90,6 +93,64 @@ while (1) {
     next unless $type == 2;
 
     decide_auth($payload);
+}
+
+# var=val lines; blank lines and lines starting with # are ignored and
+# whitespace around the name and the value is trimmed (no trailing
+# comments, so a secret may contain #). The only variable is
+#   credential=ACCESSKEY:SECRET
+# split on the first colon, so the secret may contain : and =. It may
+# repeat. Returns access key => secret. On a missing or empty file the
+# returned hash is empty and acl denies everything: there is no default.
+sub load_conf {
+    my ($path) = @_;
+    my %cred;
+    my $fh;
+    if (!open($fh, "<", $path)) {
+        print STDERR "acl: cannot read $path: $!; denying every request\n";
+        return %cred;
+    }
+    my @st = stat($fh);
+    if (@st && ($st[2] & 0077)) {
+        printf STDERR "acl: warning: %s is mode %04o; it holds secrets, "
+            . "use chmod 600 and owner root\n", $path, $st[2] & 07777;
+    }
+    my $n = 0;
+    while (my $line = <$fh>) {
+        $n++;
+        $line =~ s/\r?\n\z//;
+        $line =~ s/\A\s+//;
+        $line =~ s/\s+\z//;
+        next if $line eq "" || $line =~ /\A#/;
+        my ($var, $val) = split /=/, $line, 2;
+        if (!defined $val) {
+            print STDERR "acl: $path:$n: not var=val, ignored\n";
+            next;
+        }
+        $var =~ s/\s+\z//;
+        $val =~ s/\A\s+//;
+        if ($var ne "credential") {
+            print STDERR "acl: $path:$n: unknown variable '$var', ignored\n";
+            next;
+        }
+        my ($ak, $sk) = split /:/, $val, 2;
+        if (!defined $sk || $ak eq "" || $sk eq "" || $ak =~ m{[/,\s]}) {
+            print STDERR "acl: $path:$n: credential must be "
+                . "ACCESSKEY:SECRET (key without / , or space), ignored\n";
+            next;
+        }
+        print STDERR "acl: $path:$n: credential for '$ak' replaces an "
+            . "earlier one\n" if exists $cred{$ak};
+        $cred{$ak} = $sk;
+    }
+    close($fh);
+    if (!%cred) {
+        print STDERR "acl: no credential= in $path; denying every request\n";
+    } else {
+        print STDERR "acl: loaded " . scalar(keys %cred)
+            . " credential(s) from $path\n";
+    }
+    return %cred;
 }
 
 sub read_full {
@@ -168,6 +229,11 @@ sub decide_auth {
         my ($k, $v) = split /=/, $part, 2;
         next unless defined $k && defined $v;
         $headers{lc($k)} = $v;
+    }
+
+    if (!%credentials) {
+        reply_auth(0, "no credentials configured");
+        return;
     }
 
     my $auth = $headers{authorization};
