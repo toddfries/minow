@@ -24,7 +24,8 @@ S3 when you share a clock. Bundles when you share a solar system.
 
 The parent answers small PUT, GET, HEAD, DELETE, LIST, and Range on
 `127.0.0.1:9000`. That path still copies object bytes through Perl and
-imsg. SigV4 is not checked. See the status block at the top of `PLAN.md`
+imsg. SigV4 is checked against the keys in `/etc/minow.conf` (see
+Authentication). See the status block at the top of `PLAN.md`
 before adding a feature. Measure twice. Cut once. Run `regress` three times.
 
 ## Why
@@ -140,6 +141,34 @@ rclone check testdata/ minow:regress/
 ```
 
 If rclone is unhappy, objd is wrong. `warp` comes after this is boring.
+
+## Authentication
+
+Requests must be signed with AWS SigV4. The keys come from
+`/etc/minow.conf` (override with the `OBJD_CONF` environment variable),
+one `credential=ACCESSKEY:SECRET` line per key, split at the first colon:
+
+```
+# /etc/minow.conf
+credential=AKIAEXAMPLE:long-random-secret
+```
+
+```
+install -m 600 -o root -g wheel /dev/null /etc/minow.conf
+vi /etc/minow.conf
+```
+
+acl reads the file as root before it drops privileges. If the file is
+missing or has no `credential=`, every request is refused; there is no
+default key. A file readable by group or other gets a warning on stderr.
+Restart objd after a change; SIGHUP does not reload it. Use the same
+`access_key_id` and `secret_access_key` in the rclone section above.
+`regress/minow.conf` holds the test key (`minow` / `change-me`) that the
+regress scripts pass through `OBJD_CONF`.
+
+Only `credential=` is read from the file so far. Every key has full
+access. The other settings in `minow.conf(5)` are not read yet; use the
+`OBJD_*` environment variables.
 
 ## Regress
 

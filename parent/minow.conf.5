@@ -43,22 +43,64 @@ The
 file configures the
 .Xr objd 8
 daemon.  The file uses a simple
-.Em key = value
+.Em var = val
 format, one per line.  Lines starting with
 .Ql #
-are comments.  Empty lines are ignored.
+are comments, there are no trailing comments.  Empty lines are ignored,
+and white space around the name and the value is removed.  An unknown
+variable or a line that is not
+.Em var = val
+is reported on standard error and skipped.
 
-Configuration can also be provided via environment variables which take
-precedence over the file.
-
-The following keys are recognized:
+Only
+.Ic credential
+is read from the file today.
+It is read by the access control process while it still runs as root,
+before it drops privileges, so the file can be
+.Dq -rw------- root .
+The other settings listed below are documented for the planned
+configuration reader and are
+.Em not
+read from the file yet; set them with the
+.Ev OBJD_*
+environment variables described in
+.Sx ENVIRONMENT .
+.Pp
+.Bl -tag -width OBJD_POOL_COUNT
+.It Ic credential = Ar accesskey:secret
+An S3 access key and its secret for AWS Signature Version 4.
+The value is split at the first colon, so the secret may contain
+.Ql \&: ,
+.Ql \&=
+or
+.Ql \&# .
+The access key may not contain
+.Ql / ,
+.Ql \&,
+or white space.
+The variable may be repeated to allow more than one key.
+All keys have full access; there are no per-key permissions yet.
+If the file is missing or holds no valid
+.Ic credential ,
+every request is refused.
+There is no built-in default key.
+A warning is logged if the file is group or world accessible.
+.El
+.Pp
+The following settings are documented for the planned configuration
+reader.
+They are
+.Em not yet read
+from the file; putting one there only logs an unknown variable.
+The defaults shown are the ones objd uses when the environment variable is
+not set.
 .Bl -tag -width OBJD_POOL_COUNT
 .It Ic listen = Ar address:port
 Listen address and port.
 Default: 127.0.0.1:9000
 .It Ic user = Ar username
 Unprivileged user for child processes.
-Default: _stash
+Default: todd
 .It Ic data_dir = Ar path
 Root directory for bucket data.
 Default: /var/minow
@@ -75,15 +117,18 @@ Default: 1
 .Sh EXAMPLES
 .Pp
 .Dl # /etc/minow.conf
-.Dl listen = 127.0.0.1:9000
-.Dl user = _stash
-.Dl data_dir = /var/minow
-.Dl buf_size = 65536
-.Dl pool_count = 128
-.Dl fsync_data = 1
+.Dl credential = AKIAEXAMPLE:long-random-secret
+.Dl credential = backup:another-secret
 .Sh ENVIRONMENT
-The following environment variables override the configuration file:
+The daemon reads these environment variables.
+They are the only way to set everything except
+.Ic credential
+at present.
 .Bl -tag -width OBJD_POOL_COUNT
+.It Ev OBJD_CONF
+Path of the configuration file.
+Default:
+.Pa /etc/minow.conf
 .It Ev OBJD_LISTEN
 Equivalent to
 .Ic listen
@@ -110,7 +155,9 @@ in foreground.
 .Sh FILES
 .Bl -tag -width /etc/minow.conf
 .It Pa /etc/minow.conf
-Default configuration file location
+Default configuration file location.
+Create it with
+.Ql install -m 600 -o root -g wheel /dev/null /etc/minow.conf
 .El
 .Sh SEE ALSO
 .Xr objd 8 ,
