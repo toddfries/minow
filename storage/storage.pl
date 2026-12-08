@@ -152,7 +152,9 @@ sub serve {
             $headers{"x-stash-prefix"} // "",
             $headers{"x-stash-delimiter"} // "",
             $max + 0,
-            $headers{"x-stash-token"} // "");
+            $headers{"x-stash-token"} // "",
+            ($headers{"x-stash-list-version"} // "2") eq "1" ? 1 : 2,
+            $headers{"x-stash-encoding-type"} // "");
         print STDERR "storage: list rc=$lrc\n" if $lrc != 0;
     } else {
         Stash::http_simple($cfd, 400, "Bad Request", "", "");

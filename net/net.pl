@@ -281,7 +281,19 @@ sub handle_request {
             $headers->{"x-stash-prefix"} = $prefix;
             $headers->{"x-stash-delimiter"} = $delim;
             $headers->{"x-stash-max-keys"} = $maxkeys eq "" ? "1000" : $maxkeys;
-            $headers->{"x-stash-token"} = $token;
+            # One engine, two shapes: list-type=2 is ListObjectsV2
+            # (continuation-token, start-after); anything else is V1
+            # ListObjects (marker). Both resume after the given key.
+            if (query_param($query, "list-type") eq "2") {
+                $headers->{"x-stash-list-version"} = "2";
+                $headers->{"x-stash-token"} = $token ne "" ? $token
+                    : query_param($query, "start-after");
+            } else {
+                $headers->{"x-stash-list-version"} = "1";
+                $headers->{"x-stash-token"} = query_param($query, "marker");
+            }
+            my $enc = query_param($query, "encoding-type");
+            $headers->{"x-stash-encoding-type"} = $enc eq "url" ? "url" : "";
         } elsif ($method eq "PUT") {
             $op = "MKBUCKET";
         } elsif ($method eq "DELETE") {

@@ -246,11 +246,14 @@ static XS(xs_http_list)
 	const char *prefix = "";
 	const char *delim = "";
 	const char *token = "";
+	const char *encoding = "";
 	int max_keys = 1000;
+	int version = 2;
 	int rc;
 
 	if (items < 2)
-		croak("Usage: Stash::http_list(fd, bucket, prefix, delim, max, token)");
+		croak("Usage: Stash::http_list(fd, bucket, prefix, delim, max, "
+		    "token[, version[, encoding]])");
 	if (items >= 3 && SvOK(ST(2)))
 		prefix = SvPV_nolen(ST(2));
 	if (items >= 4 && SvOK(ST(3)))
@@ -259,8 +262,12 @@ static XS(xs_http_list)
 		max_keys = (int)SvIV(ST(4));
 	if (items >= 6 && SvOK(ST(5)))
 		token = SvPV_nolen(ST(5));
-	rc = stash_http_list((int)SvIV(ST(0)), SvPV_nolen(ST(1)), prefix,
-	    delim, max_keys, token);
+	if (items >= 7 && SvOK(ST(6)))
+		version = (int)SvIV(ST(6)) == 1 ? 1 : 2;
+	if (items >= 8 && SvOK(ST(7)))
+		encoding = SvPV_nolen(ST(7));
+	rc = stash_http_list_v((int)SvIV(ST(0)), SvPV_nolen(ST(1)), prefix,
+	    delim, max_keys, token, version, encoding);
 	XSRETURN_IV(rc);
 }
 

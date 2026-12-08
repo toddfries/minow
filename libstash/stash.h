@@ -102,6 +102,12 @@ int stash_http_simple(int fd, int status, const char *reason,
 int stash_http_list(int fd, const char *bucket, const char *prefix,
                    const char *delimiter, int max_keys,
                    const char *continuation);
+/* list_version 1 = ListObjects (Marker/NextMarker), 2 = ListObjectsV2.
+ * encoding "url" percent-encodes keys, prefixes and the delimiter. */
+int stash_http_list_v(int fd, const char *bucket, const char *prefix,
+                   const char *delimiter, int max_keys,
+                   const char *continuation, int list_version,
+                   const char *encoding);
 
 /* Initialize/fini global buffer pool */
 int stash_pledge(const char *promises);

@@ -273,9 +273,50 @@ walk_dir(const char *dirpath, const char *rel, const char *prefix,
 	return 0;
 }
 
+/* XML-escape s; when url is set, percent-encode first (S3 encoding-type=url:
+ * every byte except A-Z a-z 0-9 - _ . ~ and '/'). */
+static int
+xb_escape_enc(struct xmlbuf *b, const char *s, int url)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	const unsigned char *p;
+
+	if (!url)
+		return xb_escape(b, s);
+	for (p = (const unsigned char *)s; *p; p++) {
+		unsigned char c = *p;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+		    c == '~' || c == '/') {
+			char one[1];
+			one[0] = (char)c;
+			if (xb_add(b, one, 1) != 0)
+				return -1;
+		} else {
+			char pct[3];
+			pct[0] = '%';
+			pct[1] = hex[c >> 4];
+			pct[2] = hex[c & 0xf];
+			if (xb_add(b, pct, 3) != 0)
+				return -1;
+		}
+	}
+	return 0;
+}
+
+/* ListObjectsV2 (the original entry point; unchanged output). */
 int
 stash_http_list(int fd, const char *bucket, const char *prefix,
     const char *delimiter, int max_keys, const char *continuation)
+{
+	return stash_http_list_v(fd, bucket, prefix, delimiter, max_keys,
+	    continuation, 2, "");
+}
+
+int
+stash_http_list_v(int fd, const char *bucket, const char *prefix,
+    const char *delimiter, int max_keys, const char *continuation,
+    int list_version, const char *encoding)
 {
 	struct list_item *items = NULL;
 	size_t n = 0, cap = 0, i, shown = 0, start = 0;
@@ -283,6 +324,7 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 	char dirpath[1024];
 	int disks, d, rc, truncated = 0;
 	char countb[32], maxb[32];
+	int url_encode = 0;
 
 	if (fd < 0)
 		return -1;
@@ -292,6 +334,9 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 		delimiter = "";
 	if (continuation == NULL)
 		continuation = "";
+	if (encoding == NULL)
+		encoding = "";
+	url_encode = strcmp(encoding, "url") == 0;
 	/* max-keys=0 asks for an empty page (S3: no keys, not truncated).
 	 * Only a negative or oversize value falls back to 1000. */
 	if (max_keys < 0 || max_keys > 1000)
@@ -333,9 +378,14 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 	    "<ListBucketResult>\n  <Name>") != 0 ||
 	    xb_escape(&xb, bucket) != 0 ||
 	    xb_str(&xb, "</Name>\n  <Prefix>") != 0 ||
-	    xb_escape(&xb, prefix) != 0 ||
-	    xb_str(&xb, "</Prefix>\n  <Delimiter>") != 0 ||
-	    xb_escape(&xb, delimiter) != 0 ||
+	    xb_escape_enc(&xb, prefix, url_encode) != 0 ||
+	    xb_str(&xb, "</Prefix>\n") != 0 ||
+	    (list_version == 1 &&
+	    (xb_str(&xb, "  <Marker>") != 0 ||
+	    xb_escape_enc(&xb, continuation, url_encode) != 0 ||
+	    xb_str(&xb, "</Marker>\n") != 0)) ||
+	    xb_str(&xb, "  <Delimiter>") != 0 ||
+	    xb_escape_enc(&xb, delimiter, url_encode) != 0 ||
 	    xb_str(&xb, "</Delimiter>\n  <MaxKeys>") != 0 ||
 	    xb_str(&xb, maxb) != 0 ||
 	    xb_str(&xb, "</MaxKeys>\n") != 0) {
@@ -350,7 +400,7 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 		}
 		if (items[i].common) {
 			if (xb_str(&xb, "  <CommonPrefixes>\n    <Prefix>") != 0 ||
-			    xb_escape(&xb, items[i].name) != 0 ||
+			    xb_escape_enc(&xb, items[i].name, url_encode) != 0 ||
 			    xb_str(&xb, "</Prefix>\n  </CommonPrefixes>\n") != 0) {
 				rc = -1;
 				goto done;
@@ -364,7 +414,7 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 				continue;
 			snprintf(sizeb, sizeof sizeb, "%llu", items[i].size);
 			if (xb_str(&xb, "  <Contents>\n    <Key>") != 0 ||
-			    xb_escape(&xb, items[i].name) != 0 ||
+			    xb_escape_enc(&xb, items[i].name, url_encode) != 0 ||
 			    xb_str(&xb, "</Key>\n    <Size>") != 0 ||
 			    xb_str(&xb, sizeb) != 0 ||
 			    xb_str(&xb, "</Size>\n    <LastModified>") != 0 ||
@@ -377,19 +427,44 @@ stash_http_list(int fd, const char *bucket, const char *prefix,
 		shown++;
 	}
 	snprintf(countb, sizeof countb, "%zu", shown);
-	if (xb_str(&xb, "  <KeyCount>") != 0 || xb_str(&xb, countb) != 0 ||
-	    xb_str(&xb, "</KeyCount>\n  <IsTruncated>") != 0 ||
-	    xb_str(&xb, truncated ? "true" : "false") != 0 ||
-	    xb_str(&xb, "</IsTruncated>\n") != 0) {
+	if (url_encode &&
+	    xb_str(&xb, "  <EncodingType>url</EncodingType>\n") != 0) {
 		rc = -1;
 		goto done;
 	}
-	if (truncated && i > 0) {
-		if (xb_str(&xb, "  <NextContinuationToken>") != 0 ||
-		    xb_escape(&xb, items[i - 1].name) != 0 ||
-		    xb_str(&xb, "</NextContinuationToken>\n") != 0) {
+	if (list_version == 1) {
+		/* V1: no KeyCount, no continuation token. NextMarker is the last
+		 * entry returned (object key or common prefix), sent whenever the
+		 * listing is truncated. */
+		if (xb_str(&xb, "  <IsTruncated>") != 0 ||
+		    xb_str(&xb, truncated ? "true" : "false") != 0 ||
+		    xb_str(&xb, "</IsTruncated>\n") != 0) {
 			rc = -1;
 			goto done;
+		}
+		if (truncated && i > 0) {
+			if (xb_str(&xb, "  <NextMarker>") != 0 ||
+			    xb_escape_enc(&xb, items[i - 1].name, url_encode) != 0 ||
+			    xb_str(&xb, "</NextMarker>\n") != 0) {
+				rc = -1;
+				goto done;
+			}
+		}
+	} else {
+		if (xb_str(&xb, "  <KeyCount>") != 0 || xb_str(&xb, countb) != 0 ||
+		    xb_str(&xb, "</KeyCount>\n  <IsTruncated>") != 0 ||
+		    xb_str(&xb, truncated ? "true" : "false") != 0 ||
+		    xb_str(&xb, "</IsTruncated>\n") != 0) {
+			rc = -1;
+			goto done;
+		}
+		if (truncated && i > 0) {
+			if (xb_str(&xb, "  <NextContinuationToken>") != 0 ||
+			    xb_escape(&xb, items[i - 1].name) != 0 ||
+			    xb_str(&xb, "</NextContinuationToken>\n") != 0) {
+				rc = -1;
+				goto done;
+			}
 		}
 	}
 	if (xb_str(&xb, "</ListBucketResult>\n") != 0) {
