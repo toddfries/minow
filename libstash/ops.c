@@ -618,8 +618,18 @@ stash_rmbucket(const char *bucket)
 /* PUT object from file descriptor. Reads exactly meta->size bytes. */
 int stash_put_fd(const char *bucket, const char *key, int fd,
                  struct stash_meta *meta, const char *payload_hash) {
+    return stash_put_body(bucket, key, fd, meta, payload_hash, NULL, NULL, 0);
+}
+
+/* PUT with an optional streaming body (chunked / aws-chunked). body NULL
+ * is the plain Content-Length path. On success crc_b64 (13 bytes, or
+ * NULL) gets base64 of the big-endian finalized CRC64-NVME. Nothing is
+ * renamed into place unless the body framing and checksum trailer pass. */
+int stash_put_body(const char *bucket, const char *key, int fd,
+                   struct stash_meta *meta, const char *payload_hash,
+                   struct stash_body *body, char *crc_b64, size_t crc_b64_cap) {
     char obj_path[1024];
-    char tmp_path[1100];
+    char tmp_path[1100] = "";
     char meta_path[1100];
     char meta_tmp[1100];
     struct stash_buf *buf = NULL;
@@ -636,6 +646,9 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     int meta_fd = -1;
     int rc = STASH_ERR_IO;
     int n;
+    ssize_t got = 0;
+    struct stash_body local_body;
+    struct stash_digest *dg = NULL;
     static unsigned seq;
 
     if (fd < 0 || meta == NULL)
@@ -669,24 +682,18 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     XXH3_128bits_reset(&xstate);
     MD5_Init(&md5);
     SHA256_Init(&sha);
-    while (total < meta->size) {
-        size_t chunk;
-        ssize_t got;
-
-        chunk = buf->cap;
-        if ((uint64_t)chunk > meta->size - total)
-            chunk = (size_t)(meta->size - total);
-        got = read(fd, buf->data, chunk);
-        if (got < 0) {
-            if (errno == EINTR)
-                continue;
-            rc = STASH_ERR_IO;
-            goto out;
-        }
-        if (got == 0) {
-            rc = STASH_ERR_IO;
-            goto out;
-        }
+    if (body == NULL) {
+        stash_body_init(&local_body, fd, 0);
+        local_body.have_expect = 1;
+        local_body.expect_len = meta->size;
+        body = &local_body;
+    }
+    dg = stash_digest_new();
+    if (dg == NULL) {
+        rc = STASH_ERR_NOMEM;
+        goto out;
+    }
+    while ((got = stash_body_read(body, buf->data, buf->cap)) > 0) {
         if (stash_pwrite_full(out_fd, buf->data, (size_t)got, (off_t)total) != 0) {
             rc = STASH_ERR_IO;
             goto out;
@@ -695,10 +702,21 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         XXH3_128bits_update(&xstate, buf->data, (size_t)got);
         MD5_Update(&md5, buf->data, (size_t)got);
         SHA256_Update(&sha, buf->data, (size_t)got);
+        stash_digest_update(dg, buf->data, (size_t)got);
         total += (uint64_t)got;
     }
     stash_buf_release(buf);
     buf = NULL;
+    if (got < 0) {
+        rc = body->err != STASH_OK ? body->err : STASH_ERR_IO;
+        goto out;
+    }
+    rc = stash_body_finish(body);
+    if (rc != STASH_OK) {
+        if (!body->chunked)
+            rc = STASH_ERR_IO;	/* short plain body: old behaviour */
+        goto out;
+    }
 
     if (g_cfg.fsync_data)
         fsync(out_fd);
@@ -712,17 +730,23 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
     MD5_Final(dig, &md5);
     SHA256_Final(shadig, &sha);
     if (payload_hash != NULL && payload_hash[0] != '\0' &&
-        strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0) {
+        strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0 &&
+        strcmp(payload_hash, "STREAMING-UNSIGNED-PAYLOAD-TRAILER") != 0) {
         if (stash_sigv4_payload_digest_match(payload_hash, shadig,
             sizeof shadig) != STASH_OK) {
             rc = STASH_ERR_SIGV4;
             goto out;
         }
     }
+    m.crc64 = crc ^ CRC64_NVME_XOR;
+    stash_digest_final(dg);
+    rc = stash_trailer_verify(body, body->trailer_decl, m.crc64, dg,
+        body->ck_detail, sizeof body->ck_detail);
+    if (rc != STASH_OK)
+        goto out;
     memcpy(m.etag, dig, MD5_DIGEST_LENGTH);
     m.etag_len = MD5_DIGEST_LENGTH;
     XXH3_128bits_digest(&xstate, &xxh_lo, &xxh_hi);
-    m.crc64 = crc ^ CRC64_NVME_XOR;
     m.xxh3_lo = xxh_lo;
     m.xxh3_hi = xxh_hi;
 
@@ -744,9 +768,14 @@ int stash_put_fd(const char *bucket, const char *key, int fd,
         goto out;
     }
     meta_tmp[0] = '\0';
-    if (mirror_pair(bucket, key, obj_path, meta_path) != 0)
+    if (mirror_pair(bucket, key, obj_path, meta_path) != 0) {
+        stash_digest_free(dg);
         return STASH_ERR_IO;
+    }
     *meta = m;
+    if (crc_b64 != NULL && crc_b64_cap >= 13)
+        stash_crc64_b64(m.crc64, crc_b64);
+    stash_digest_free(dg);
     return STASH_OK;
 
 out:
@@ -760,6 +789,7 @@ out:
         unlink(tmp_path);
     if (meta_tmp[0] != '\0')
         unlink(meta_tmp);
+    stash_digest_free(dg);
     return rc;
 }
 
@@ -897,7 +927,21 @@ int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
                              const struct stash_meta *meta,
                              const char *payload_hash, char *etag_hex) {
+    return stash_multipart_put_part_body(bucket, key, upload_id, part_number,
+        fd, meta, payload_hash, etag_hex, NULL, NULL, 0);
+}
+
+int stash_multipart_put_part_body(const char *bucket, const char *key,
+                             const char *upload_id, int part_number, int fd,
+                             const struct stash_meta *meta,
+                             const char *payload_hash, char *etag_hex,
+                             struct stash_body *body, char *crc_b64,
+                             size_t crc_b64_cap) {
     char part_path[1024];
+    char tmp_path[1100] = "";
+    struct stash_body local_body;
+    struct stash_digest *dg = NULL;
+    uint64_t crc = CRC64_NVME_INIT;
     SHA256_CTX sha;
     MD5_CTX pmd5;
     unsigned char shadig[SHA256_DIGEST_LENGTH];
@@ -915,45 +959,72 @@ int stash_multipart_put_part(const char *bucket, const char *key,
 
     /* O_TRUNC, not O_EXCL: a client retries a failed part with the same
      * number and the retry has to replace it. */
-    int out_fd = open(part_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    /* Write a temp file and rename over the part only on success: a
+     * failed retry (short body, bad checksum trailer) leaves the part
+     * stored by an earlier good upload untouched. */
+    if (snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", part_path,
+        (int)getpid()) >= (int)sizeof tmp_path)
+        return STASH_ERR_INVAL;
+    int out_fd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (out_fd < 0) return STASH_ERR_IO;
     
     struct stash_buf *buf = stash_buf_acquire();
     if (!buf) {
         close(out_fd);
-        unlink(part_path);
+        unlink(tmp_path);
         return STASH_ERR_NOMEM;
     }
     
     {
-        /* Exactly Content-Length bytes. Zero means an empty part, not
-         * "read until EOF" (that blocks on an open client socket). */
-        uint64_t want = meta ? meta->size : 0;
+        /* Exactly Content-Length bytes (plain), or the decoded chunked
+         * body. Zero means an empty part, not "read until EOF". */
         uint64_t got = 0;
         off_t off = 0;
+        ssize_t n;
+        int rc;
+
+        if (body == NULL) {
+            stash_body_init(&local_body, fd, 0);
+            local_body.have_expect = 1;
+            local_body.expect_len = meta ? meta->size : 0;
+            body = &local_body;
+        }
+        dg = stash_digest_new();
+        if (dg == NULL) {
+            stash_buf_release(buf);
+            close(out_fd);
+            unlink(tmp_path);
+            return STASH_ERR_NOMEM;
+        }
         SHA256_Init(&sha);
         MD5_Init(&pmd5);
-        while (got < want) {
-            size_t chunk = buf->cap;
-            ssize_t n;
-            if ((uint64_t)chunk > want - got)
-                chunk = (size_t)(want - got);
-            n = read(fd, buf->data, chunk);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0 ||
-                stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
-                /* Short or failed body: do not leave a truncated part
-                 * that complete would splice into the object. */
+        while ((n = stash_body_read(body, buf->data, buf->cap)) > 0) {
+            if (stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
                 stash_buf_release(buf);
                 close(out_fd);
-                unlink(part_path);
+                unlink(tmp_path);
+                stash_digest_free(dg);
                 return STASH_ERR_IO;
             }
             SHA256_Update(&sha, buf->data, (size_t)n);
             MD5_Update(&pmd5, buf->data, (size_t)n);
+            crc = crc64_nvme_update(crc, buf->data, (size_t)n);
+            stash_digest_update(dg, buf->data, (size_t)n);
             off += n;
             got += (uint64_t)n;
+        }
+        rc = n < 0 ? (body->err != STASH_OK ? body->err : STASH_ERR_IO)
+            : stash_body_finish(body);
+        if (rc != STASH_OK) {
+            if (!body->chunked)
+                rc = STASH_ERR_IO;
+            /* Short or failed body: do not leave a truncated part
+             * that complete would splice into the object. */
+            stash_buf_release(buf);
+            close(out_fd);
+            unlink(tmp_path);
+            stash_digest_free(dg);
+            return rc;
         }
         SHA256_Final(shadig, &sha);
         MD5_Final(pdig, &pmd5);
@@ -966,11 +1037,32 @@ int stash_multipart_put_part(const char *bucket, const char *key,
     /* Same rule as put_fd: a real digest must match the bytes read. */
     if (payload_hash != NULL && payload_hash[0] != '\0' &&
         strcmp(payload_hash, "UNSIGNED-PAYLOAD") != 0 &&
+        strcmp(payload_hash, "STREAMING-UNSIGNED-PAYLOAD-TRAILER") != 0 &&
         stash_sigv4_payload_digest_match(payload_hash, shadig,
         sizeof shadig) != STASH_OK) {
-        unlink(part_path);
+        unlink(tmp_path);
+        stash_digest_free(dg);
         return STASH_ERR_SIGV4;
     }
+    stash_digest_final(dg);
+    {
+        int trc = stash_trailer_verify(body, body->trailer_decl,
+            crc ^ CRC64_NVME_XOR, dg, body->ck_detail,
+            sizeof body->ck_detail);
+
+        if (trc != STASH_OK) {
+            unlink(tmp_path);
+            stash_digest_free(dg);
+            return trc;
+        }
+    }
+    stash_digest_free(dg);
+    if (rename(tmp_path, part_path) != 0) {
+        unlink(tmp_path);
+        return STASH_ERR_IO;
+    }
+    if (crc_b64 != NULL && crc_b64_cap >= 13)
+        stash_crc64_b64(crc ^ CRC64_NVME_XOR, crc_b64);
     /* S3 part ETag: hex MD5 of the part bytes. */
     if (etag_hex != NULL)
         md5_hex(pdig, etag_hex);

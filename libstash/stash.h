@@ -60,6 +60,52 @@ struct stash_meta {
 #define STASH_F_MULTIPART  0x01
 #define STASH_F_EC         0x02  /* erasure coded (later) */
 
+/* Error codes for streaming uploads (chunked / aws-chunked). */
+#define STASH_ERR_BADCHUNK	(-9)	/* malformed, truncated, size mismatch */
+#define STASH_ERR_BADDIGEST	(-10)	/* checksum trailer does not match */
+#define STASH_ERR_NOTIMPL	(-11)	/* signed streaming, unknown checksum */
+
+/* Streaming body reader: identity (Content-Length) or HTTP/1.1 chunked
+ * (which is also the aws-chunked framing). */
+struct stash_body {
+	int fd;
+	int chunked;
+	int state;
+	int eof;
+	int err;
+	int signed_chunks;
+	unsigned char buf[65536];
+	size_t off, len;
+	char line[1024];
+	size_t line_len;
+	uint64_t chunk_left;
+	uint64_t total;		/* decoded bytes delivered */
+	int have_expect;
+	uint64_t expect_len;	/* x-amz-decoded-content-length / Content-Length */
+	char trailers[8192];	/* trailer lines, '\n' separated */
+	size_t trailer_len;
+	const char *trailer_decl;	/* x-amz-trailer request header */
+	char ck_detail[64];		/* checksum algorithm text, for errors */
+};
+
+void stash_body_init(struct stash_body *b, int fd, int chunked);
+/* Decoded bytes: >0 count, 0 end of body, -1 error (b->err). */
+ssize_t stash_body_read(struct stash_body *b, void *dst, size_t want);
+int stash_body_finish(struct stash_body *b);
+
+void stash_crc64_b64(uint64_t crc, char out[13]);
+/* Verify trailers in b->trailers (and the x-amz-trailer request header
+ * trailer_decl, or NULL) against digests of the decoded body.
+ * crc64 is the finalized CRC64-NVME. detail gets the algorithm name. */
+struct stash_digest;	/* opaque; see chunked.c */
+int stash_trailer_verify(const struct stash_body *b, const char *trailer_decl,
+    uint64_t crc64, const struct stash_digest *dg, char *detail, size_t detail_cap);
+struct stash_digest *stash_digest_new(void);
+void stash_digest_free(struct stash_digest *d);
+void stash_digest_init(struct stash_digest *d);
+void stash_digest_update(struct stash_digest *d, const void *p, size_t n);
+void stash_digest_final(struct stash_digest *d);
+
 /* Buffer pool for zero-copy I/O */
 struct stash_bufpool;
 struct stash_buf {
@@ -174,6 +220,9 @@ int stash_meta_read(int fd, char **key_out, struct stash_meta *meta);
  * is not renamed into place. */
 int stash_put_fd(const char *bucket, const char *key, int fd,
                  struct stash_meta *meta, const char *payload_hash);
+int stash_put_body(const char *bucket, const char *key, int fd,
+                   struct stash_meta *meta, const char *payload_hash,
+                   struct stash_body *body, char *crc_b64, size_t crc_b64_cap);
 int stash_mkbucket(const char *bucket);
 int stash_rmbucket(const char *bucket);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,
@@ -197,6 +246,12 @@ int stash_multipart_put_part(const char *bucket, const char *key,
                              const char *upload_id, int part_number, int fd,
                              const struct stash_meta *meta,
                              const char *payload_hash, char *etag_hex);
+int stash_multipart_put_part_body(const char *bucket, const char *key,
+                             const char *upload_id, int part_number, int fd,
+                             const struct stash_meta *meta,
+                             const char *payload_hash, char *etag_hex,
+                             struct stash_body *body, char *crc_b64,
+                             size_t crc_b64_cap);
 int stash_multipart_complete(const char *bucket, const char *key,
                              const char *upload_id, int part_count,
                              const int *part_numbers,

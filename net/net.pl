@@ -246,10 +246,26 @@ sub handle_request {
         return;
     }
 
-    if (($headers->{"transfer-encoding"} // "") =~ /chunked/i) {
-        send_error($sock, 400, "Bad Request");
-        finish_client($sel, $sock);
-        return;
+    # HTTP/1.1 chunked (aws-cli 2.23+ aws-chunked uploads). Storage
+    # decodes the framing from the client socket. A message with both
+    # Transfer-Encoding and Content-Length is ambiguous (smuggling).
+    my $te = lc($headers->{"transfer-encoding"} // "");
+    $te =~ s/\s+//g;
+    my $chunked = 0;
+    if ($te ne "") {
+        if ($te ne "chunked" || exists $headers->{"content-length"}) {
+            send_error($sock, 400, "Bad Request");
+            finish_client($sel, $sock);
+            return;
+        }
+        $chunked = 1;
+    }
+    my $ce = lc($headers->{"content-encoding"} // "");
+    $ce =~ s/\s+//g;
+    # Other Content-Encoding values are left as before (stored as sent).
+    $chunked = 1 if $ce eq "aws-chunked";
+    if (($headers->{"x-amz-content-sha256"} // "") =~ /^STREAMING-AWS4-/i) {
+        $headers->{"x-stash-stream-signed"} = "1";
     }
 
     my $prefix = query_param($query, "prefix");
@@ -311,7 +327,7 @@ sub handle_request {
             return;
         }
         $clen = $headers->{"content-length"};
-    } elsif ($method eq "PUT") {
+    } elsif ($method eq "PUT" && !$chunked) {
         send_error($sock, 411, "Length Required");
         finish_client($sel, $sock);
         return;
@@ -371,7 +387,9 @@ sub handoff {
     my ($pend) = @_;
     my $sock = $pend->{sock};
     my $headers = $pend->{headers};
+    # Do not invite a body we will refuse (signed aws-chunked streaming).
     if (($pend->{op} // "") eq "PUT" &&
+        !(($headers->{"x-stash-stream-signed"} // "") eq "1") &&
         ($headers->{expect} // "") =~ /100-continue/i) {
         write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
     }

@@ -151,6 +151,118 @@ static XS(xs_put)
 	XSRETURN(2);
 }
 
+/* Streaming-aware PUT / UploadPart.
+ * Stash::put_body(bucket, key, fd, size, payload_hash, chunked, len_known,
+ *                 trailer_decl) -> (rc, etag_hex, crc64nvme_b64)
+ * Stash::mpu_part_body(bucket, key, upload, part, fd, size, payload_hash,
+ *                 chunked, len_known, trailer_decl) -> same
+ * size is Content-Length, or x-amz-decoded-content-length when chunked;
+ * len_known = 0 means the decoded length was not declared. */
+static int
+stream_args(struct stash_body *b, int fd, int chunked, int len_known,
+    uint64_t size, const char *trailer_decl)
+{
+	stash_body_init(b, fd, chunked);
+	b->have_expect = len_known;
+	b->expect_len = size;
+	b->trailer_decl = trailer_decl;
+	return 0;
+}
+
+static int
+parse_size(SV *sv, unsigned long long *out)
+{
+	const char *s = SvPV_nolen(sv);
+	char *end = NULL;
+
+	errno = 0;
+	*out = strtoull(s, &end, 10);
+	return (s[0] == '\0' || end == s || *end != '\0' || errno == ERANGE)
+	    ? -1 : 0;
+}
+
+static XS(xs_put_body)
+{
+	dXSARGS;
+	struct stash_meta meta;
+	struct stash_body body;
+	char hex[33], crc[13];
+	unsigned long long sz;
+	const char *ph = NULL, *decl = NULL;
+	int rc;
+
+	if (items != 8)
+		croak("Usage: Stash::put_body(bucket, key, fd, size, payload_hash, "
+		    "chunked, len_known, trailer_decl)");
+	hex[0] = '\0';
+	crc[0] = '\0';
+	if (parse_size(ST(3), &sz) != 0) {
+		EXTEND(SP, 4);
+		ST(0) = sv_2mortal(newSViv(STASH_ERR_INVAL));
+		ST(1) = sv_2mortal(newSVpv("", 0));
+		ST(2) = sv_2mortal(newSVpv("", 0));
+		ST(3) = sv_2mortal(newSVpv("", 0));
+		XSRETURN(4);
+	}
+	memset(&meta, 0, sizeof meta);
+	meta.size = (uint64_t)sz;
+	meta.mtime = (uint64_t)time(NULL);
+	if (SvOK(ST(4)) && SvCUR(ST(4)) > 0)
+		ph = SvPV_nolen(ST(4));
+	if (SvOK(ST(7)) && SvCUR(ST(7)) > 0)
+		decl = SvPV_nolen(ST(7));
+	stream_args(&body, (int)SvIV(ST(2)), SvTRUE(ST(5)), SvTRUE(ST(6)),
+	    (uint64_t)sz, decl);
+	rc = stash_put_body(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    (int)SvIV(ST(2)), &meta, ph, &body, crc, sizeof crc);
+	if (rc == STASH_OK && meta.etag_len == 16)
+		hex16(meta.etag, hex);
+	else if (rc == STASH_OK)
+		rc = STASH_ERR_IO;
+	EXTEND(SP, 4);
+	ST(0) = sv_2mortal(newSViv(rc));
+	ST(1) = sv_2mortal(newSVpv(hex, 0));
+	ST(2) = sv_2mortal(newSVpv(rc == STASH_OK ? crc : "", 0));
+	ST(3) = sv_2mortal(newSVpv(body.ck_detail, 0));
+	XSRETURN(4);
+}
+
+static XS(xs_mpu_part_body)
+{
+	dXSARGS;
+	struct stash_meta meta;
+	struct stash_body body;
+	char hex[33], crc[13];
+	unsigned long long sz;
+	const char *ph = NULL, *decl = NULL;
+	int rc;
+
+	if (items != 10)
+		croak("Usage: Stash::mpu_part_body(bucket, key, upload, part, fd, "
+		    "size, payload_hash, chunked, len_known, trailer_decl)");
+	hex[0] = '\0';
+	crc[0] = '\0';
+	if (parse_size(ST(5), &sz) != 0)
+		sz = 0;
+	memset(&meta, 0, sizeof meta);
+	meta.size = (uint64_t)sz;
+	if (SvOK(ST(6)) && SvCUR(ST(6)) > 0)
+		ph = SvPV_nolen(ST(6));
+	if (SvOK(ST(9)) && SvCUR(ST(9)) > 0)
+		decl = SvPV_nolen(ST(9));
+	stream_args(&body, (int)SvIV(ST(4)), SvTRUE(ST(7)), SvTRUE(ST(8)),
+	    (uint64_t)sz, decl);
+	rc = stash_multipart_put_part_body(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), (int)SvIV(ST(3)), (int)SvIV(ST(4)), &meta, ph,
+	    hex, &body, crc, sizeof crc);
+	EXTEND(SP, 4);
+	ST(0) = sv_2mortal(newSViv(rc));
+	ST(1) = sv_2mortal(newSVpv(hex, 0));
+	ST(2) = sv_2mortal(newSVpv(rc == STASH_OK ? crc : "", 0));
+	ST(3) = sv_2mortal(newSVpv(body.ck_detail, 0));
+	XSRETURN(4);
+}
+
 static XS(xs_head)
 {
 	dXSARGS;
@@ -412,6 +524,8 @@ XS(boot_Stash)
 	newXS("Stash::imsg_send", xs_imsg_send, __FILE__);
 	newXS("Stash::imsg_recv", xs_imsg_recv, __FILE__);
 	newXS("Stash::put", xs_put, __FILE__);
+	newXS("Stash::put_body", xs_put_body, __FILE__);
+	newXS("Stash::mpu_part_body", xs_mpu_part_body, __FILE__);
 	newXS("Stash::head", xs_head, __FILE__);
 	newXS("Stash::get_sendfile", xs_get, __FILE__);
 	newXS("Stash::delete_obj", xs_delete, __FILE__);

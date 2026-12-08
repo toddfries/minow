@@ -415,6 +415,16 @@ static int normalize_hash(const char *in, char out[65]) {
 		memcpy(out, tmp, sizeof "UNSIGNED-PAYLOAD");
 		return 0;
 	}
+	/* aws-chunked streaming. The token is signed literally as the
+	 * payload hash, so keep it as is. Signed streaming variants are
+	 * accepted here so the signature verifies; storage then answers
+	 * 400 NotImplemented for them. */
+	if (strcmp(tmp, "STREAMING-UNSIGNED-PAYLOAD-TRAILER") == 0 ||
+	    strcmp(tmp, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD") == 0 ||
+	    strcmp(tmp, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER") == 0) {
+		memcpy(out, tmp, strlen(tmp) + 1);
+		return 0;
+	}
 	if (strlen(tmp) != 64) return -1;
 	for (i = 0; i < 64; i++) {
 		unsigned char c = (unsigned char)tmp[i];
@@ -452,7 +462,8 @@ int stash_sigv4_check_payload_hash(const char *payload_hash, size_t body_len) {
 	/* rclone streams the body and signs this token instead of a
 	 * digest. There is nothing to compare. A real hex digest is
 	 * still checked against the bytes in stash_put_fd. */
-	if (strcmp(tmp, "UNSIGNED-PAYLOAD") == 0)
+	if (strcmp(tmp, "UNSIGNED-PAYLOAD") == 0 ||
+	    strncmp(tmp, "STREAMING-", 10) == 0)
 		return STASH_OK;
 	if (normalize_hash(tmp, hash) != 0)
 		return STASH_ERR_SIGV4;

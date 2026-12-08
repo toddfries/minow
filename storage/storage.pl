@@ -48,6 +48,9 @@ use constant {
     STASH_ERR_SIGV4 => -4,
     STASH_ERR_NOTFOUND => -6,
     STASH_ERR_EXISTS => -7,
+    STASH_ERR_BADCHUNK => -9,
+    STASH_ERR_BADDIGEST => -10,
+    STASH_ERR_NOTIMPL => -11,
 };
 
 my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
@@ -161,25 +164,99 @@ sub serve {
     }
 }
 
+# How the request body is framed.
+#   plain: Content-Length bytes.
+#   chunked: Transfer-Encoding: chunked and/or Content-Encoding: aws-chunked;
+#     the decoded size is x-amz-decoded-content-length when present.
+# Signed streaming (STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]) is not
+# implemented: reject with 400 before reading the body.
+sub body_spec {
+    my ($clen, $headers) = @_;
+    my $te = lc($headers->{"transfer-encoding"} // "");
+    my $ce = lc($headers->{"content-encoding"} // "");
+    my $sha = $headers->{"x-amz-content-sha256"} // "";
+    my $dcl = $headers->{"x-amz-decoded-content-length"};
+    my %bs = (chunked => 0, len_known => 1, size => $clen,
+        trailer => $headers->{"x-amz-trailer"} // "", reject => "");
+    $te =~ s/\s+//g;
+    $ce =~ s/\s+//g;
+    $bs{chunked} = 1 if $te eq "chunked" || $ce eq "aws-chunked";
+    if ($sha =~ /^STREAMING-AWS4-/i) {
+        $bs{reject} = "signed";
+    } elsif ($bs{chunked}) {
+        if (defined $dcl && $dcl ne "") {
+            if ($dcl =~ /^\d+$/ && length($dcl) <= 19) {
+                $bs{size} = $dcl;
+            } else {
+                $bs{reject} = "decoded-length";
+            }
+        } elsif ($te eq "chunked") {
+            $bs{len_known} = 0;
+            $bs{size} = 0;
+        }
+        # aws-chunked without Transfer-Encoding: Content-Length is the
+        # encoded length, not the object size; leave len_known 0 unless
+        # decoded length was given.
+        if ($te ne "chunked" && !(defined $dcl && $dcl ne "")) {
+            $bs{len_known} = 0;
+            $bs{size} = 0;
+        }
+    }
+    return \%bs;
+}
+
+sub upload_reject {
+    my ($cfd, $bs, $bucket) = @_;
+    if ($bs->{reject} eq "signed") {
+        send_s3_error($cfd, 400, "Bad Request", "NotImplemented",
+            "Signed aws-chunked streaming (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) is not implemented",
+            $bucket);
+    } else {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+            "Invalid x-amz-decoded-content-length", $bucket);
+    }
+}
+
+sub upload_error {
+    my ($cfd, $rc, $bucket, $detail) = @_;
+    $detail //= "";
+    $detail =~ s/[^A-Za-z0-9_.:-]//g;
+    if (defined $rc && $rc == STASH_ERR_BADDIGEST) {
+        send_s3_error($cfd, 400, "Bad Request", "BadDigest",
+            "The checksum trailer you specified did not match what we received",
+            $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_BADCHUNK) {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+            "Malformed chunked body, missing checksum trailer, or decoded length mismatch",
+            $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_NOTIMPL) {
+        send_s3_error($cfd, 400, "Bad Request", "NotImplemented",
+            $detail ne ""
+                ? "Not implemented: $detail"
+                : "Signed aws-chunked streaming or this checksum algorithm is not implemented",
+            $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } elsif (defined $rc && $rc == STASH_ERR_SIGV4) {
+        Stash::http_simple($cfd, 403, "Forbidden", "", "");
+    } else {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    }
+}
+
 sub do_put {
     my ($cfd, $bucket, $key, $clen, $headers) = @_;
     my $ph = $headers->{"x-amz-content-sha256"} // "";
-    my ($prc, $etag) = Stash::put($bucket, $key, $cfd, $clen, $ph);
+    my $bs = body_spec($clen, $headers);
+    return upload_reject($cfd, $bs, $bucket) if $bs->{reject};
+    my ($prc, $etag, $crc, $detail) = Stash::put_body($bucket, $key, $cfd, $bs->{size},
+        $ph, $bs->{chunked}, $bs->{len_known}, $bs->{trailer});
     if (!defined $prc || $prc != STASH_OK) {
-        my $status = 500;
-        my $msg = "Internal Server Error";
-        if (defined $prc && $prc == STASH_ERR_INVAL) {
-            $status = 400;
-            $msg = "Bad Request";
-        } elsif (defined $prc && $prc == STASH_ERR_SIGV4) {
-            $status = 403;
-            $msg = "Forbidden";
-        }
         print STDERR "storage: put failed rc=" . ($prc // "undef") . "\n";
-        Stash::http_simple($cfd, $status, $msg, "", "");
-        return;
+        return upload_error($cfd, $prc, $bucket, $detail);
     }
-    Stash::http_simple($cfd, 200, "OK", "ETag: \"$etag\"\r\n", "");
+    Stash::http_simple($cfd, 200, "OK",
+        "ETag: \"$etag\"\r\nx-amz-checksum-crc64nvme: $crc\r\n", "");
 }
 
 sub do_get {
@@ -381,13 +458,16 @@ sub do_mpu_part {
         Stash::http_simple($cfd, 400, "Bad Request", "", "");
         return;
     }
-    my ($rc, $etag) = Stash::mpu_part($bucket, $key, $id, $part + 0, $cfd,
-        $clen, $headers->{"x-amz-content-sha256"} // "");
+    my $bs = body_spec($clen, $headers);
+    return upload_reject($cfd, $bs, $bucket) if $bs->{reject};
+    my ($rc, $etag, $crc, $detail) = Stash::mpu_part_body($bucket, $key, $id, $part + 0,
+        $cfd, $bs->{size}, $headers->{"x-amz-content-sha256"} // "",
+        $bs->{chunked}, $bs->{len_known}, $bs->{trailer});
     if (!defined $rc || $rc != STASH_OK) {
-        mpu_fail($cfd, $rc);
-        return;
+        return upload_error($cfd, $rc, $bucket, $detail);
     }
-    Stash::http_simple($cfd, 200, "OK", "ETag: \"$etag\"\r\n", "");
+    Stash::http_simple($cfd, 200, "OK",
+        "ETag: \"$etag\"\r\nx-amz-checksum-crc64nvme: $crc\r\n", "");
 }
 
 sub do_mpu_complete {
