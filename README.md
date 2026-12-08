@@ -163,6 +163,7 @@ missing or has no `credential=`, every request is refused; there is no
 default key. A file readable by group or other gets a warning on stderr.
 Restart objd after a change; SIGHUP does not reload it. Use the same
 `access_key_id` and `secret_access_key` in the rclone section above.
+A restarted acl (objd restarts any child that exits) uses the file as it was when objd started, so change it, then restart objd.
 `regress/minow.conf` holds the test key (`minow` / `change-me`) that the
 regress scripts pass through `OBJD_CONF`.
 

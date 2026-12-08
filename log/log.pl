@@ -53,6 +53,10 @@ ObjdPriv::drop_privileges($user, "log");
 
 print STDERR "log: started\n";
 
+# log only reads and writes its socket and stderr.
+Stash::pledge("stdio") == 0 or die "log: pledge: $!\n";
+$IB->send(Stash::MSG_ACK, "R\0log") == 1 or die "log: ready: $!\n";
+
 # Main loop: one imsg at a time from the parent, answered with MSG_ACK.
 # The "LOG: " line is unchanged (the log format is not yet approved).
 while (1) {

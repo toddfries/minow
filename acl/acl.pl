@@ -66,7 +66,12 @@ print STDERR "acl: started\n";
 
 # FFI::Platypus is not installed. This .so is the libstash binding.
 load_sigv4();
+# acl needs no file after this point (the credentials and StashSig.so are
+# loaded): unveil nothing, then lock, before pledge drops the unveil promise.
+Stash::unveil("/", "") == 0 or die "acl: unveil: $!";
+Stash::unveil() == 0 or die "acl: unveil lock: $!";
 Stash::pledge("stdio unix recvfd") == 0 or die "acl: pledge: $!";
+$IB->send(Stash::MSG_ACK, "R\0acl") == 1 or die "acl: ready: $!\n";
 
 use constant SKEW_MAX => 900;
 
@@ -91,7 +96,12 @@ sub load_conf {
     my ($path) = @_;
     my %cred;
     my $fh;
-    if (!open($fh, "<", $path)) {
+    # A restarted acl cannot open $path (the parent dropped root), so objd
+    # hands it the descriptor it opened as root, as OBJD_CONF_FD.
+    my $cfd = $ENV{OBJD_CONF_FD};
+    if (defined $cfd && $cfd =~ /\A[0-9]+\z/ && open($fh, "<&=", $cfd)) {
+        seek($fh, 0, 0);
+    } elsif (!open($fh, "<", $path)) {
         print STDERR "acl: cannot read $path: $!; denying every request\n";
         return %cred;
     }

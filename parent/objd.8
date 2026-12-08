@@ -75,6 +75,25 @@ The storage layer uses
 for all hot-path operations: HMAC-SHA256 (via LibreSSL), CRC64-NVME,
 xxHash, packed metadata, and buffer-pooled I/O.  Object bytes never
 enter Perl scalars.
+.Sh SUPERVISION
+The parent restarts a child that exits, waiting longer after each quick
+failure (see
+.Ev OBJD_RESTART_BASE ) .
+A restarted acl uses the credentials file as it was when
+.Nm
+started. A request waiting on an acl that died is refused with 403.
+The parent is the hub: if it dies, the children see end of file on their
+socket and exit.
+.Pp
+When run as a daemon, the first process waits until every child reported
+ready and only then exits 0. If a child fails to start (bad
+.Ev OBJD_LISTEN ,
+port in use, unusable data directory) it exits non-zero with a message on
+stderr and nothing is left running. The daemon uses absolute paths, changes
+to /, sets umask 077 and points stdin, stdout and stderr at /dev/null; run
+with
+.Ev OBJD_FOREGROUND
+to see the children's messages.
 .Sh OPTIONS
 .Bl -tag -width Ds
 .It Fl f
@@ -101,6 +120,21 @@ Buffer pool count.
 Default: 128
 .It Ev OBJD_FOREGROUND
 If set, run in foreground.
+.It Ev OBJD_RESTART_BASE
+Seconds to wait before restarting a child that exited; the delay doubles
+with each quick failure in a row, up to
+.Ev OBJD_RESTART_MAX .
+Defaults: 1 and 30.
+.It Ev OBJD_RESTART_STABLE
+A child that ran at least this many seconds starts again from the base
+delay.
+Default: 30
+.It Ev OBJD_STARTUP_TIMEOUT
+Seconds to wait for all four children to report ready.
+Default: 20
+.It Ev OBJD_LIBEXEC
+Directory holding the child programs (net, acl, storage, log), when they
+are not next to the source tree or in /usr/local/libexec/objd.
 .El
 .Sh FILES
 .Bl -tag -width /var/minow

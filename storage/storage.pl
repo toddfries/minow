@@ -82,6 +82,7 @@ for my $d (split /:/, $data_dir) {
 Stash::unveil() == 0 or die "storage: unveil lock: $!";
 Stash::pledge("stdio rpath wpath cpath inet recvfd") == 0
     or die "storage: pledge: $!";
+$IB->send(Stash::MSG_ACK, "R\0storage") == 1 or die "storage: ready: $!\n";
 
 while (1) {
     my ($mtype, $body, $cfd) = $IB->recv;

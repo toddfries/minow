@@ -31,6 +31,7 @@ sub load {
         for my $c (
             "libstash/obj/stashglue.so",
             "$base/../libstash/obj/stashglue.so",
+            "/usr/local/lib/minow/stashglue.so",
         ) {
             if (-f $c) {
                 $so = $c;

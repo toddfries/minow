@@ -86,6 +86,8 @@ setsockopt($server, IPPROTO_TCP, TCP_NODELAY, 1)
 print STDERR "net: listening on $listen_addr\n";
 Stash::pledge("stdio inet unix sendfd recvfd") == 0
     or die "net: pledge: $!";
+# Startup is done: tell the parent (its handshake waits for this).
+$IB->send(Stash::MSG_ACK, "R\0net") == 1 or die "net: ready: $!\n";
 
 $SIG{TERM} = $SIG{INT} = sub {
     print STDERR "net: shutting down\n";
