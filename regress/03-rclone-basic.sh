@@ -30,7 +30,7 @@ rm -rf /tmp/minow_test /tmp/testdata /tmp/hello.out
 mkdir -p /tmp/minow_test
 
 # Start objd in background
-OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19001 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
+OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19001 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
 OBJD_PID=$!
 
 # Give it time to start

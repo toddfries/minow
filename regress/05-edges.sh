@@ -23,7 +23,7 @@ export OBJD_CONF
 HOST=127.0.0.1:19076
 rm -rf /tmp/minow_edges
 mkdir -p /tmp/minow_edges
-OBJD_FOREGROUND=1 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_edges \
+OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_edges \
     OBJD_LISTEN=$HOST perl parent/objd.pl >/tmp/minow_edges.log 2>&1 &
 PID=$!
 sleep 0.4

@@ -62,7 +62,7 @@ make -C "$ROOT/libstash"
 make -C "$ROOT/acl"
 make -C "$ROOT/parent"
 
-OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER=todd OBJD_DATA_DIR="$DATA" \
+OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$DATA" \
     "$ROOT/parent/obj/objd" >"$LOG" 2>&1 &
 OBJD_PID=$!
 

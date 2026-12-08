@@ -22,7 +22,7 @@
 # objects or in-progress multipart uploads.
 #
 # Environment overrides:
-#   OBJD_USER    service user (default todd)
+#   OBJD_USER    service user (default: the invoking user, id -un)
 #   MINOW_OBJD   objd command (default parent/obj/objd, else perl parent/objd.pl)
 #   MINOW_WRAP   prefix command, e.g. "fakeroot" when not root and setgroups
 #                is not permitted (Linux without privileges)
@@ -78,7 +78,7 @@ fi
 
 # shellcheck disable=SC2086
 ${MINOW_WRAP:-} env OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" \
-    OBJD_USER="${OBJD_USER:-todd}" OBJD_DATA_DIR="$D0:$D1" \
+    OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$D0:$D1" \
     $OBJD >"$LOG" 2>&1 &
 OBJD_PID=$!
 

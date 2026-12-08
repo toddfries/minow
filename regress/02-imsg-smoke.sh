@@ -27,7 +27,7 @@ OBJD_CONF="$ROOT/regress/minow.conf"
 export OBJD_CONF
 
 # Start objd in background
-OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER=todd OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
+OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
 OBJD_PID=$!
 
 # Give it time to start

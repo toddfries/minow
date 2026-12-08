@@ -38,7 +38,7 @@ done
 rm -rf "$D0" "$D1"
 mkdir -p "$D0" "$D1"
 HOST=127.0.0.1:19077
-OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-todd}" OBJD_DATA_DIR="$D0:$D1" \
+OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$D0:$D1" \
     OBJD_LISTEN=$HOST perl parent/objd.pl >/tmp/minow_two.log 2>&1 &
 PID=$!
 sleep 0.4
@@ -73,7 +73,7 @@ test "$got" = "mirror-me"
 kill $PID
 wait $PID 2>/dev/null || true
 sleep 0.3
-OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-todd}" OBJD_DATA_DIR="$D0:$D1" \
+OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$D0:$D1" \
     OBJD_LISTEN=$HOST perl parent/objd.pl >/tmp/minow_two.log 2>&1 &
 PID=$!
 sleep 0.4
