@@ -305,6 +305,11 @@ sub route_message {
         POSIX::close($fd) if $fd >= 0;
         return;
     }
+    if ($src_name eq "storage" && $type == Stash::MSG_DONE) {
+        forward($children{net}, Stash::MSG_DONE, $data, -1, "net");
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
     # storage writes HTTP on the client fd. It does not send the object back.
     if ($fd >= 0) {
         POSIX::close($fd);

@@ -37,7 +37,6 @@
 .Nd Minimal Object Works parent daemon
 .Sh SYNOPSIS
 .Nm objd
-.Op Fl f
 .Sh DESCRIPTION
 The
 .Nm objd
@@ -67,7 +66,7 @@ Centralized logging
 
 The parent process retains root privileges only for binding the listen
 socket and forking children; all children drop to the unprivileged
-.Em _stash
+.Em todd
 user.
 
 The storage layer uses
@@ -94,13 +93,11 @@ to /, sets umask 077 and points stdin, stdout and stderr at /dev/null; run
 with
 .Ev OBJD_FOREGROUND
 to see the children's messages.
-.Sh OPTIONS
-.Bl -tag -width Ds
-.It Fl f
-Run in foreground; do not daemonize.  Useful for debugging and
-supervision via
-.Xr rcctl 8 .
-.El
+.Pp
+There are no command-line options.  To stay in the foreground (for
+debugging), set
+.Ev OBJD_FOREGROUND
+to 1.
 .Sh ENVIRONMENT
 .Bl -tag -width OBJD_LISTEN
 .It Ev OBJD_LISTEN
@@ -108,7 +105,7 @@ Listen address and port.
 Default: 127.0.0.1:9000
 .It Ev OBJD_USER
 Unprivileged user for child processes.
-Default: _stash
+Default: todd
 .It Ev OBJD_DATA_DIR
 Root directory for bucket data.
 Default: /var/minow
@@ -147,7 +144,7 @@ Control socket for
 .Sh EXAMPLES
 Start the daemon in foreground:
 .Pp
-.Dl $ objd -f
+.Dl $ env OBJD_FOREGROUND=1 objd
 .Pp
 Start via rcctl(8):
 .Pp

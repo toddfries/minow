@@ -75,6 +75,40 @@ $IB->send(Stash::MSG_ACK, "R\0acl") == 1 or die "acl: ready: $!\n";
 
 use constant SKEW_MAX => 900;
 
+# "id.N" of the request being decided, for the log lines.
+my $LOG_LABEL = "";
+
+# Access key named by the request, for "ak=": from the Authorization
+# header's Credential=, else from a presigned query's X-Amz-Credential=.
+# Only the key is taken; the signature and the rest of the query are never
+# logged. "-" when there is none.
+sub access_key_of {
+    my ($headers, $query) = @_;
+    my $ak;
+    my $auth = $headers->{authorization};
+    if (defined $auth && $auth =~ /Credential=\s*([^\/\s,]+)/) {
+        $ak = $1;
+    } elsif (defined $query) {
+        for my $pair (split /&/, $query) {
+            my ($k, $v) = split /=/, $pair, 2;
+            next if !defined $k || lc($k) ne "x-amz-credential";
+            $v //= "";
+            $v =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge;
+            ($ak) = split /\//, $v, 2;
+            last;
+        }
+    }
+    return "-" if !defined $ak || $ak eq "";
+    return Stash::log_clean($ak, 128);
+}
+
+# "/path" without the query string (a presigned query holds the signature).
+sub path_of {
+    my ($path) = @_;
+    $path = "/" if !defined $path || $path eq "";
+    return Stash::log_clean($path);
+}
+
 while (1) {
     my ($type, $payload, $fd) = $IB->recv;
     last if !defined $type || $type < 0;
@@ -82,7 +116,11 @@ while (1) {
     last if $type == Stash::MSG_SHUTDOWN;
     next unless $type == Stash::MSG_AUTH_REQ;
 
-    decide_auth($payload);
+    # The request header carries the connection id and request number.
+    my ($cid, undef, undef, $rest, $reqno) = Stash::req_unpack($payload);
+    $LOG_LABEL = defined $rest ? Stash::req_label($cid, $reqno) : "";
+    decide_auth($rest // "");
+    $LOG_LABEL = "";
 }
 
 # var=val lines; blank lines and lines starting with # are ignored and
@@ -163,13 +201,19 @@ sub load_sigv4 {
 }
 
 # Leading 'A' so net does not treat this as a storage response.
+# $extra: { ak =>, method =>, path => } for the connection log line.
 sub reply_auth {
-    my ($ok, $msg) = @_;
+    my ($ok, $msg, $extra) = @_;
     $msg //= "";
+    $extra //= {};
+    my $label = $LOG_LABEL ne "" ? "$LOG_LABEL " : "";
+    my $ak = $extra->{ak} // "-";
     if ($ok) {
-        print STDERR "acl: allow\n";
+        print STDERR "acl: ${label}allow ak=$ak\n";
     } else {
-        print STDERR "acl: deny $msg\n";
+        print STDERR "acl: ${label}deny " . Stash::log_clean($msg, 64) . " "
+            . Stash::log_clean($extra->{method} // "-", 16) . " "
+            . path_of($extra->{path}) . " ak=$ak\n";
     }
     $IB->send(Stash::MSG_AUTH_REPLY, join("\0", "A", $ok ? "1" : "0", $msg)) == 1
         or die "acl: imsg send: $!\n";
@@ -187,13 +231,15 @@ sub amz_epoch {
 sub decide_auth {
     my ($payload) = @_;
     my @parts = split /\0/, $payload;
+    my %logx;
     if (@parts < 7 || ($parts[0] // "") ne "AUTH") {
-        reply_auth(0, "not auth");
+        reply_auth(0, "not auth", \%logx);
         return;
     }
     my (undef, $method, $path, $query, undef, undef, $body_len, @rest) = @parts;
+    %logx = (method => $method, path => $path);
     if (!defined $body_len || $body_len !~ /^\d+$/) {
-        reply_auth(0, "bad length");
+        reply_auth(0, "bad length", \%logx);
         return;
     }
     my %headers;
@@ -203,15 +249,16 @@ sub decide_auth {
         next unless defined $k && defined $v;
         $headers{lc($k)} = $v;
     }
+    $logx{ak} = access_key_of(\%headers, $query);
 
     if (!%credentials) {
-        reply_auth(0, "no credentials configured");
+        reply_auth(0, "no credentials configured", \%logx);
         return;
     }
 
     my $auth = $headers{authorization};
     if (!defined $auth || $auth eq "") {
-        reply_auth(0, "missing authorization");
+        reply_auth(0, "missing authorization", \%logx);
         return;
     }
 
@@ -223,21 +270,21 @@ sub decide_auth {
         my $key;
         $key = $1 if $auth =~ /Credential=([^\/\s,]+)\//;
         if (defined $key && !exists $credentials{$key}) {
-            reply_auth(0, "unknown key");
+            reply_auth(0, "unknown key", \%logx);
             return;
         }
-        reply_auth(0, "malformed authorization");
+        reply_auth(0, "malformed authorization", \%logx);
         return;
     }
 
     if (!exists $credentials{$access_key}) {
-        reply_auth(0, "unknown key");
+        reply_auth(0, "unknown key", \%logx);
         return;
     }
     my $secret = $credentials{$access_key};
 
     if ($region ne "us-east-1" || $service ne "s3") {
-        reply_auth(0, "bad scope");
+        reply_auth(0, "bad scope", \%logx);
         return;
     }
 
@@ -248,30 +295,30 @@ sub decide_auth {
     }
     my $ts = amz_epoch($amz);
     if (!defined $ts) {
-        reply_auth(0, "bad date");
+        reply_auth(0, "bad date", \%logx);
         return;
     }
     if (substr($amz, 0, 8) ne $date) {
-        reply_auth(0, "credential date");
+        reply_auth(0, "credential date", \%logx);
         return;
     }
     my $delta = time() - $ts;
     $delta = -$delta if $delta < 0;
     if ($delta > SKEW_MAX) {
-        reply_auth(0, "clock skew");
+        reply_auth(0, "clock skew", \%logx);
         return;
     }
 
     my %signed_set = map { $_ => 1 } split /;/, $signed;
     if (!$signed_set{host} || !$signed_set{"x-amz-date"}) {
-        reply_auth(0, "signed headers");
+        reply_auth(0, "signed headers", \%logx);
         return;
     }
 
     my $ph = $headers{"x-amz-content-sha256"};
     $ph = "" if !defined $ph;
     if (StashSig::check_payload_hash($ph, $body_len + 0) != 0) {
-        reply_auth(0, "payload hash");
+        reply_auth(0, "payload hash", \%logx);
         return;
     }
 
@@ -282,14 +329,14 @@ sub decide_auth {
     my $canon = StashSig::canonical($method, $path // "", $query // "",
                                     $blob, $signed, $ph);
     if (!defined $canon) {
-        reply_auth(0, "canonical");
+        reply_auth(0, "canonical", \%logx);
         return;
     }
     my $rc = StashSig::verify($access_key, $secret, $region, $service,
                               $amz, $signed, $signature, $canon);
     if ($rc != 0) {
-        reply_auth(0, "signature");
+        reply_auth(0, "signature", \%logx);
         return;
     }
-    reply_auth(1, "");
+    reply_auth(1, "", \%logx);
 }

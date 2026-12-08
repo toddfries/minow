@@ -37,6 +37,7 @@ use IO::Socket::IP;
 use IO::Select;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(setuid setgid getpwnam);
+use Time::HiRes ();
 
 $| = 1;
 $SIG{PIPE} = "IGNORE";
@@ -104,10 +105,19 @@ my @pending_auth;
 use constant HDR_TIMEOUT => 30;
 use constant HDR_MAX => 8192;
 my %pending_hdr;    # fileno => { sock, buf, start }
-# Reserved request fields (MSG_REQUEST header): connection id and peer.
-# fileno => { id, addr, port }; set at accept, taken at handoff.
+# Connection logging (pass 8D). fileno => {
+#   id     random 64-bit connection id, 16 hex digits (Stash::conn_id)
+#   addr, port  peer
+#   n      requests seen on this connection
+#   t0     accept time (HiRes) for the close line
+#   sel    the IO::Select
+#   held   1 while storage owns a dup of the client fd (waiting for DONE)
+#   drop   1 if the peer went away while storage held it
+#   closed 1 once the close line is logged
+# }
 my %conn_info;
-my $conn_seq = 0;
+# connection id => fileno, to find the connection when storage reports DONE
+my %conn_by_id;
 
 while (1) {
     expire_header_waits($sel);
@@ -121,11 +131,19 @@ while (1) {
                 or print STDERR "net: TCP_NODELAY on client: $!\n";
             # Non-blocking so a short header read returns to select.
             $client->blocking(0);
+            my $cid = Stash::conn_id();
             $conn_info{fileno($client)} = {
-                id => ++$conn_seq,
+                sock => $client,
+                id => $cid,
                 addr => $client->peerhost // "",
                 port => $client->peerport // 0,
+                n => 0,
+                t0 => Time::HiRes::time(),
+                sel => $sel,
             };
+            $conn_by_id{$cid} = fileno($client);
+            print STDERR "net: $cid connect from "
+                . peer_text($client->peerhost, $client->peerport) . "\n";
             $pending_hdr{fileno($client)} = {
                 sock => $client,
                 buf => "",
@@ -138,6 +156,42 @@ while (1) {
             read_more_headers($sel, $fh);
         }
     }
+}
+
+sub peer_text {
+    my ($addr, $port) = @_;
+    $addr //= "";
+    $port //= 0;
+    $addr = "[$addr]" if $addr =~ /:/;
+    return Stash::log_clean("$addr:$port", 80);
+}
+
+# "bucket/key" as in the approved log format; "/" for the service root.
+sub obj_text {
+    my ($bucket, $key) = @_;
+    $bucket //= "";
+    $key //= "";
+    return "/" if $bucket eq "";
+    return Stash::log_clean($key eq "" ? $bucket : "$bucket/$key");
+}
+
+# Log the close line once and forget the connection.
+sub conn_closed {
+    my ($ci) = @_;
+    return if !$ci || $ci->{closed};
+    $ci->{closed} = 1;
+    delete $conn_by_id{$ci->{id}} if defined $ci->{id};
+    my $ms = int((Time::HiRes::time() - ($ci->{t0} // Time::HiRes::time())) * 1000);
+    print STDERR "net: $ci->{id} close requests=$ci->{n} ms=$ms\n";
+}
+
+# Does this request ask to close, or is it HTTP/1.0 without keep-alive?
+sub wants_close {
+    my ($hdr, $headers) = @_;
+    my $conn = lc($headers->{connection} // "");
+    return 1 if $conn =~ /\bclose\b/;
+    return 1 if $hdr =~ /\A[A-Z]+ \S+ HTTP\/1\.0\r\n/ && $conn !~ /\bkeep-alive\b/;
+    return 0;
 }
 
 # 408 and close any client whose headers have not finished in 30s.
@@ -216,6 +270,10 @@ sub parent_message {
         print STDERR "net: BODY frame rejected\n";
         return;
     }
+    if ($type == Stash::MSG_DONE) {
+        storage_done($payload // "");
+        return;
+    }
     if ($type == Stash::MSG_AUTH_REPLY && defined $payload && $payload =~ /^A\0/) {
         my $pend = shift @pending_auth;
         my (undef, $ok) = split /\0/, $payload, 3;
@@ -239,6 +297,11 @@ sub handle_request {
         send_error($sock, 400, "Bad Request");
         finish_client($sel, $sock);
         return;
+    }
+    my $ci = $conn_info{fileno($sock)};
+    if ($ci) {
+        $ci->{n}++;
+        $ci->{close} = wants_close($hdr, $headers);
     }
 
     my ($path, $query) = split /\?/, $target, 2;
@@ -362,6 +425,12 @@ sub handle_request {
     # Body stays in the kernel socket. Take the fd off select so those
     # bytes are not parsed as another request while acl decides.
     $sel->remove($sock);
+    if ($ci) {
+        print STDERR "net: " . Stash::req_label($ci->{id}, $ci->{n})
+            . " " . Stash::log_clean($method, 16) . " "
+            . obj_text($bucket, $key)
+            . " clen=" . Stash::log_clean($clen, 32) . "\n";
+    }
     queue_auth($sel, $sock, $method, $path, $query, $bucket, $key,
                $headers, $op, $clen);
 }
@@ -382,10 +451,13 @@ sub queue_auth {
             return;
         }
     }
-    my $payload = join("\0",
+    my $ci = $conn_info{fileno($sock)} // {};
+    my $payload = Stash::req_pack($ci->{id}, $ci->{addr}, $ci->{port},
+        join("\0",
         "AUTH", $method, $path // "", $query // "",
         $bucket // "", $key // "", $clen,
-        map { $_ . "=" . ($headers->{$_} // "") } sort keys %$headers);
+        map { $_ . "=" . ($headers->{$_} // "") } sort keys %$headers),
+        $ci->{n} // 0, 0);
     if (length($payload) > 16000) {
         send_error($sock, 431, "Request Header Fields Too Large");
         finish_client($sel, $sock);
@@ -422,16 +494,22 @@ sub handoff {
     my $payload = join("\0", $pend->{op}, $pend->{bucket}, $pend->{key},
         $pend->{clen},
         map { "$_=" . $headers->{$_} } sort keys %$headers);
-    print STDERR "net: $pend->{op} bucket=$pend->{bucket} key=$pend->{key} clen=$pend->{clen}\n";
-    my $ci = delete $conn_info{fileno($sock)} // {};
+    my $ci = $conn_info{fileno($sock)} // {};
+    my $flags = $ci->{close} ? Stash::REQ_F_CLOSE : 0;
     my $rc = $IB->send(Stash::MSG_REQUEST,
-        Stash::req_pack($ci->{id}, $ci->{addr}, $ci->{port}, $payload),
+        Stash::req_pack($ci->{id}, $ci->{addr}, $ci->{port}, $payload,
+            $ci->{n} // 0, $flags),
         fileno($sock));
     if ($rc != 1) {
         print STDERR "net: imsg_send: $!\n";
         send_error($sock, 500, "Internal Server Error");
+        finish_client($pend->{sel}, $sock);
+        return;
     }
-    finish_client($pend->{sel}, $sock);
+    # Keep our copy of the client fd: storage got a dup. We wait for
+    # MSG_DONE before reading the next request (keep-alive) or closing.
+    $ci->{held} = 1;
+    $sel->remove($sock) if $sel && $sel->exists($sock);
 }
 
 sub parse_request {
@@ -508,8 +586,30 @@ sub write_all {
     return 1;
 }
 
+# storage finished the response for one request ("conn_hex\0reqno\0keep").
+sub storage_done {
+    my ($payload) = @_;
+    my ($id, undef, $keep) = split /\0/, $payload, 3;
+    my $fn = $conn_by_id{$id // ""};
+    return if !defined $fn;
+    my $ci = $conn_info{$fn} or return;
+    $ci->{held} = 0;
+    my $sock = $ci->{sock};
+    if ($ci->{drop} || !$keep || !defined $sock) {
+        delete $conn_info{$fn};
+        conn_closed($ci);
+        close $sock if defined $sock;
+        return;
+    }
+    # keep-alive: read the next request on this connection
+    $sock->blocking(0);
+    $pending_hdr{$fn} = { sock => $sock, buf => "", start => time() };
+    $ci->{sel}->add($sock) if $ci->{sel} && !$ci->{sel}->exists($sock);
+}
+
 sub send_error {
     my ($sock, $status, $msg) = @_;
+    # net answers errors itself and closes the connection afterwards.
     my $resp = "HTTP/1.1 $status $msg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     write_all($sock, $resp);
 }
@@ -517,10 +617,21 @@ sub send_error {
 sub finish_client {
     my ($sel, $sock) = @_;
     my $fn = eval { fileno($sock) };
+    my $held = 0;
     if (defined $fn) {
         delete $pending_hdr{$fn};
-        delete $conn_info{$fn};
+        my $ci = $conn_info{$fn};
+        if ($ci && $ci->{held}) {
+            # storage still writes the response on its dup of this fd.
+            # Keep our fd open so its number is not reused; storage_done
+            # logs the close and closes it.
+            $ci->{drop} = 1;
+            $held = 1;
+        } else {
+            delete $conn_info{$fn};
+            conn_closed($ci);
+        }
     }
     $sel->remove($sock) if $sel && $sel->exists($sock);
-    close $sock;
+    close $sock unless $held;
 }

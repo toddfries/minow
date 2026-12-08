@@ -29,15 +29,56 @@
 #include <sys/stat.h>
 #include <time.h>
 
+static int g_close_after;
+static int g_resp_status;
+static uint64_t g_resp_bytes;
+
+void
+stash_conn_set_close(int close_after)
+{
+	g_close_after = close_after ? 1 : 0;
+}
+
+static int
+stash_conn_is_close(void)
+{
+	return g_close_after;
+}
+
+void
+stash_resp_reset(void)
+{
+	g_resp_status = 0;
+	g_resp_bytes = 0;
+}
+
+int
+stash_resp_status(void)
+{
+	return g_resp_status;
+}
+
+uint64_t
+stash_resp_bytes(void)
+{
+	return g_resp_bytes;
+}
+
 int
 stash_http_header(int fd, int status, const char *reason, uint64_t content_length,
     const char *extra)
 {
 	char hdr[1024];
 	int n;
+	const char *conn;
 
 	if (fd < 0 || status < 100 || status > 599)
 		return -1;
+	/* Keep-alive unless net marked this client fd as the last response
+	 * on its connection (stash_conn_close). */
+	conn = stash_conn_is_close() ? "Connection: close\r\n" : "";
+	g_resp_status = status;
+	g_resp_bytes = content_length;
 	if (reason == NULL || reason[0] == '\0')
 		reason = "OK";
 	if (strchr(reason, '\r') != NULL || strchr(reason, '\n') != NULL)
@@ -47,10 +88,10 @@ stash_http_header(int fd, int status, const char *reason, uint64_t content_lengt
 	n = snprintf(hdr, sizeof(hdr),
 	    "HTTP/1.1 %d %s\r\n"
 	    "Content-Length: %llu\r\n"
-	    "Connection: close\r\n"
+	    "%s"
 	    "%s"
 	    "\r\n",
-	    status, reason, (unsigned long long)content_length, extra);
+	    status, reason, (unsigned long long)content_length, conn, extra);
 	if (n < 0 || (size_t)n >= sizeof(hdr))
 		return -1;
 	return stash_write_full(fd, hdr, (size_t)n);

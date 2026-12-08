@@ -68,36 +68,88 @@ use constant {
     MSG_ACK        => 6,  # generic ack ("1\0OK"), e.g. log -> parent
     MSG_REQUEST    => 7,  # net -> parent -> storage, carries the client
                           # fd; payload = req_pack header + op fields
+    MSG_DONE       => 8,  # storage -> parent -> net: response finished,
+                          # "conn_hex\0reqno\0keep" (keep 1: keep-alive)
 };
 
-# Fixed 64-byte header at the front of every MSG_REQUEST. The fields are
-# reserved for connection tracking: a 64-bit connection id and the peer
-# address/port. Nothing logs them yet (the log format is not approved).
-#   C  version (1)        C  reserved (0)       n  peer port
-#   N  conn id high 32    N  conn id low 32     a46 peer address (NUL pad)
-#   x6 reserved
+# Fixed 64-byte header at the front of every MSG_REQUEST (and, since the
+# connection logging, of every MSG_AUTH_REQ).
+#   C  version (1)        C  flags              n  peer port
+#   a8 connection id (8 random bytes)           a46 peer address (NUL pad)
+#   N  request number (1, 2, ... per connection; shown in base 62)
+#   x2 reserved
+# flags bit 0: the connection is closing after this response, so the
+# receiver of the client fd may close it.
+# The connection id is passed around as 16 lowercase hex digits.
 use constant REQ_HDR_LEN => 64;
+use constant REQ_F_CLOSE => 1;
 
-sub req_pack {
-    my ($conn_id, $peer_addr, $peer_port, $rest) = @_;
-    $conn_id //= 0;
-    my $hi = int($conn_id / 4294967296);
-    my $lo = $conn_id - $hi * 4294967296;
-    my $addr = substr($peer_addr // "", 0, 45);
-    return pack("C C n N N a46 x6", 1, 0, ($peer_port // 0) & 0xffff,
-        $hi, $lo, $addr) . ($rest // "");
+sub conn_hex_ok {
+    my ($h) = @_;
+    return defined $h && $h =~ /\A[0-9a-f]{16}\z/;
 }
 
-# Returns (conn_id, peer_addr, peer_port, rest) or () if malformed.
+sub req_pack {
+    my ($conn_hex, $peer_addr, $peer_port, $rest, $reqno, $flags) = @_;
+    if (!conn_hex_ok($conn_hex)) {
+        # a plain decimal number (regress 17) is written as its 64-bit value
+        if (defined $conn_hex && $conn_hex =~ /\A[0-9]{1,20}\z/) {
+            my $v = $conn_hex;
+            my $hi = int($v / 4294967296);
+            my $lo = $v - $hi * 4294967296;
+            $conn_hex = sprintf("%08x%08x", $hi, $lo);
+        } else {
+            $conn_hex = "0" x 16;
+        }
+    }
+    my $addr = substr($peer_addr // "", 0, 45);
+    return pack("C C n H16 a46 N x2", 1, ($flags // 0) & 0xff,
+        ($peer_port // 0) & 0xffff, $conn_hex, $addr, $reqno // 0)
+        . ($rest // "");
+}
+
+# Returns (conn_hex, peer_addr, peer_port, rest, reqno, flags) or () if
+# malformed.
 sub req_unpack {
     my ($data) = @_;
     return () if !defined $data || length($data) < REQ_HDR_LEN;
-    my ($ver, undef, $port, $hi, $lo, $addr) =
-        unpack("C C n N N a46", $data);
+    my ($ver, $flags, $port, $conn, $addr, $reqno) =
+        unpack("C C n H16 a46 N", $data);
     return () if $ver != 1;
     $addr =~ s/\0.*\z//s;
-    return ($hi * 4294967296 + $lo, $addr, $port,
-        substr($data, REQ_HDR_LEN));
+    return ($conn, $addr, $port, substr($data, REQ_HDR_LEN), $reqno, $flags);
+}
+
+# Base-62 request number, digits in the order 0-9a-zA-Z: 1..9, a..z, A..Z,
+# 10, ... .9 -> .a, .z -> .A, .Z -> .10, .ZZ -> .100.
+use constant B62 => "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+sub base62 {
+    my ($n) = @_;
+    return "0" if !defined $n || $n !~ /\A[0-9]+\z/ || $n == 0;
+    my $s = "";
+    while ($n > 0) {
+        $s = substr(B62, $n % 62, 1) . $s;
+        $n = int($n / 62);
+    }
+    return $s;
+}
+
+# "id.N" label used in the per-request log lines.
+sub req_label {
+    my ($conn_hex, $n) = @_;
+    return ($conn_hex // ("0" x 16)) . "." . base62($n);
+}
+
+# Make a client-controlled string safe for one log line: printable ASCII
+# only, others shown as \xNN; cap the length.
+sub log_clean {
+    my ($s, $max) = @_;
+    $s = "" if !defined $s;
+    $max //= 1024;
+    $s = substr($s, 0, $max) . "..." if length($s) > $max;
+    $s =~ s/([^\x20-\x7e])/sprintf("\\x%02x", ord($1))/ge;
+    return $s;
 }
 
 package Stash::Imsg;

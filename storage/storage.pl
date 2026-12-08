@@ -35,6 +35,7 @@ use Stash;
 Stash::set_title("objd", "storage");
 use ObjdPriv;
 use POSIX qw(setuid setgid getpwnam strftime);
+use Time::HiRes ();
 
 $| = 1;
 $SIG{PIPE} = "IGNORE";
@@ -104,15 +105,40 @@ while (1) {
         print STDERR "storage: request without client fd\n";
         next;
     }
-    # conn id and peer are reserved; nothing logs them yet.
-    my (undef, undef, undef, $req) = Stash::req_unpack($body);
+    my ($cid, undef, undef, $req, $reqno, $flags) = Stash::req_unpack($body);
     if (!defined $req) {
         print STDERR "storage: malformed request header\n";
         POSIX::close($cfd);
         next;
     }
+    my $close_after = (($flags // 0) & Stash::REQ_F_CLOSE) ? 1 : 0;
+    my $t0 = Time::HiRes::time();
+    Stash::resp_reset();
+    Stash::conn_set_close($close_after);
+    my ($method, $bucket, $key) = split /\0/, $req, 4;
+    # Log the HTTP method, not the internal op name (LISTBUCKETS is GET /).
+    my %verb = (LISTBUCKETS => "GET", LIST => "GET", MKBUCKET => "PUT",
+        RMBUCKET => "DELETE", MPU_INIT => "POST", MPU_PART => "PUT",
+        MPU_COMPLETE => "POST", MPU_ABORT => "DELETE");
+    my $log_method = $verb{$method // ""} // $method;
     serve($req, $cfd);
     POSIX::close($cfd);
+    my ($status, $bytes) = Stash::resp_info();
+    my $ms = int((Time::HiRes::time() - $t0) * 1000);
+    print STDERR "storage: " . Stash::req_label($cid, $reqno) . " "
+        . Stash::log_clean($log_method, 16) . " " . obj_text($bucket, $key)
+        . " " . ($status || "-") . " bytes=$bytes ms=$ms\n";
+    $IB->send(Stash::MSG_DONE,
+        join("\0", $cid, $reqno // 0, $close_after ? 0 : 1), -1);
+}
+
+# "bucket/key" as in the approved log format; "/" for the service root.
+sub obj_text {
+    my ($bucket, $key) = @_;
+    $bucket //= "";
+    $key //= "";
+    return "/" if $bucket eq "";
+    return Stash::log_clean($key eq "" ? $bucket : "$bucket/$key");
 }
 
 sub serve {
@@ -131,7 +157,6 @@ sub serve {
         $headers{lc($k)} = $v;
     }
 
-    print STDERR "storage: $method bucket=$bucket key=$key clen=$clen\n";
     if ($method eq "PUT") {
         do_put($cfd, $bucket, $key, $clen, \%headers);
     } elsif ($method eq "MKBUCKET") {

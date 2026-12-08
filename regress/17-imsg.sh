@@ -145,7 +145,9 @@ close $w;    # compose dup'd it; the child's copy is the only writer left
 my $line = <$r>;
 die "no line through the passed fd\n" if !defined $line;
 chomp $line;
-my $want = "fd-ok id=$id addr=2001:db8::1 port=65000 rest=GET|b|k|0";
+# The connection id travels as 8 bytes and comes back as 16 hex digits.
+my $idhex = sprintf("%016x", $id);
+my $want = "fd-ok id=$idhex addr=2001:db8::1 port=65000 rest=GET|b|k|0";
 die "fd line '$line', want '$want'\n" if $line ne $want;
 print "ok: one MSG_REQUEST with one fd; reserved fields round-trip\n";
 my ($t, $d) = $ib->recv;

@@ -700,6 +700,61 @@ static XS(xs_write_full)
 	XSRETURN_IV(rc);
 }
 
+
+/* Stash::conn_id: random 64-bit connection id as 16 lowercase hex digits.
+ * arc4random_buf is in libc on OpenBSD and in glibc >= 2.36. */
+static XS(xs_conn_id)
+{
+	dXSARGS;
+	unsigned char b[8];
+	char out[17];
+	static const char hexd[] = "0123456789abcdef";
+	int i;
+
+	if (items != 0)
+		croak("Usage: Stash::conn_id()");
+	arc4random_buf(b, sizeof b);
+	for (i = 0; i < 8; i++) {
+		out[i * 2] = hexd[b[i] >> 4];
+		out[i * 2 + 1] = hexd[b[i] & 0xf];
+	}
+	out[16] = '\0';
+	XSRETURN_PV(out);
+}
+
+
+static XS(xs_conn_set_close)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: Stash::conn_set_close(close_after)");
+	stash_conn_set_close((int)SvIV(ST(0)));
+	XSRETURN_EMPTY;
+}
+
+/* (status, bytes) of the last response written; (0, 0) if none. */
+static XS(xs_resp_info)
+{
+	dXSARGS;
+
+	if (items != 0)
+		croak("Usage: Stash::resp_info()");
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSViv(stash_resp_status()));
+	ST(1) = sv_2mortal(newSVuv(stash_resp_bytes()));
+	XSRETURN(2);
+}
+
+static XS(xs_resp_reset)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+
+	stash_resp_reset();
+	XSRETURN_EMPTY;
+}
+
 XS(boot_Stash)
 {
 	dXSARGS;
@@ -730,6 +785,10 @@ XS(boot_Stash)
 	newXS("Stash::mpu_abort", xs_mpu_abort, __FILE__);
 	newXS("Stash::write_full", xs_write_full, __FILE__);
 	newXS("Stash::set_title", xs_set_title, __FILE__);
+	newXS("Stash::conn_id", xs_conn_id, __FILE__);
+	newXS("Stash::conn_set_close", xs_conn_set_close, __FILE__);
+	newXS("Stash::resp_info", xs_resp_info, __FILE__);
+	newXS("Stash::resp_reset", xs_resp_reset, __FILE__);
 	newXS("Stash::pledge", xs_pledge, __FILE__);
 	newXS("Stash::unveil", xs_unveil, __FILE__);
 	XSRETURN_YES;

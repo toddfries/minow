@@ -272,6 +272,16 @@ struct stash_config {
 int stash_init(const struct stash_config *cfg);
 void stash_fini(void);
 
+/* Response logging and keep-alive (pass 8D). stash_http_header records the
+ * status and Content-Length of the last response written; net marks a
+ * request as "close after this response" in the request header, and
+ * storage calls stash_conn_set_close before it writes the response.
+ * Storage serves one request at a time, so one flag is enough. */
+void stash_conn_set_close(int close_after);
+void stash_resp_reset(void);
+int stash_resp_status(void);
+uint64_t stash_resp_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif
