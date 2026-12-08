@@ -25,6 +25,17 @@
 
 #include "stash.h"
 
+#include <sys/types.h>
+#include <sys/queue.h>
+#include <sys/uio.h>
+#include <stdint.h>
+#include <unistd.h>
+#ifdef __OpenBSD__
+#include <imsg.h>
+#else
+#include "compat/imsg.h"
+#endif
+
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,52 +73,191 @@ static XS(xs_init)
 	XSRETURN_IV(rc);
 }
 
-static XS(xs_imsg_send)
+/*
+ * Stash::Imsg - thin wrappers of imsg(3): imsgbuf_init, imsg_compose,
+ * imsgbuf_flush, imsgbuf_read, imsgbuf_get, imsgbuf_allow_fdpass.
+ * OpenBSD links libutil (-lutil). Other systems build the vendored
+ * OpenBSD imsg in compat/ (ISC), same API.
+ *
+ * The object is a blessed ref to an IV holding the struct imsgbuf
+ * pointer (sv_setref_pv). Every method checks SvIOK and recovers the
+ * pointer with INT2PTR; DESTROY runs imsgbuf_clear and frees it.
+ */
+static struct imsgbuf *
+imsg_self(pTHX_ SV *self, const char *meth)
 {
-	dXSARGS;
-	STRLEN len = 0;
-	const char *payload = "";
-	int rc;
+	SV *iv;
 
-	if (items != 4)
-		croak("Usage: Stash::imsg_send(sock, type, payload, fd)");
-	if (SvOK(ST(2)))
-		payload = SvPVbyte(ST(2), len);
-	rc = stash_imsg_send((int)SvIV(ST(0)), (int)SvIV(ST(1)),
-	    payload, (size_t)len, (int)SvIV(ST(3)));
-	XSRETURN_IV(rc);
+	if (!SvROK(self))
+		croak("Stash::Imsg::%s: not an object", meth);
+	iv = SvRV(self);
+	if (!SvIOK(iv))
+		croak("Stash::Imsg::%s: object is not an IV pointer", meth);
+	return INT2PTR(struct imsgbuf *, SvIV(iv));
 }
 
-static XS(xs_imsg_recv)
+/* Stash::Imsg->new(fd): init, cap at STASH_IMSG_MAX, allow fd passing. */
+static XS(xs_imsg_new)
 {
 	dXSARGS;
-	unsigned char *payload;
-	size_t paylen = 0;
-	int type = 0, fd = -1, rc;
+	struct imsgbuf *ib;
+	const char *class;
+	SV *obj;
+
+	if (items != 2)
+		croak("Usage: Stash::Imsg->new(fd)");
+	class = SvPV_nolen(ST(0));
+	ib = calloc(1, sizeof(*ib));
+	if (ib == NULL)
+		croak("Stash::Imsg::new: out of memory");
+	if (imsgbuf_init(ib, (int)SvIV(ST(1))) == -1) {
+		free(ib);
+		XSRETURN_UNDEF;
+	}
+	if (imsgbuf_set_maxsize(ib, STASH_IMSG_MAX) == -1) {
+		imsgbuf_clear(ib);
+		free(ib);
+		XSRETURN_UNDEF;
+	}
+	imsgbuf_allow_fdpass(ib);
+	obj = sv_newmortal();
+	sv_setref_pv(obj, class, (void *)ib);
+	ST(0) = obj;
+	XSRETURN(1);
+}
+
+/* $ib->compose(type, data, fd): fd -1 for none. The fd is dup'd first
+ * because imsg_compose takes ownership (closes it once sent); the
+ * caller keeps its own. Returns 1 on success, -1 on error. */
+static XS(xs_imsg_compose)
+{
+	dXSARGS;
+	struct imsgbuf *ib;
+	const char *data = "";
+	STRLEN len = 0;
+	int fd = -1, dfd = -1, rc;
+	uint32_t type;
+
+	if (items < 3 || items > 4)
+		croak("Usage: $ib->compose(type, data[, fd])");
+	ib = imsg_self(aTHX_ ST(0), "compose");
+	type = (uint32_t)SvUV(ST(1));
+	if (SvOK(ST(2)))
+		data = SvPVbyte(ST(2), len);
+	if (items == 4 && SvOK(ST(3)))
+		fd = (int)SvIV(ST(3));
+	if (type < 1)
+		XSRETURN_IV(-1);
+	if (fd >= 0) {
+		dfd = dup(fd);
+		if (dfd == -1)
+			XSRETURN_IV(-1);
+	}
+	rc = imsg_compose(ib, type, 0, 0, dfd, data, (size_t)len);
+	if (rc != 1) {
+		if (dfd >= 0)
+			close(dfd);
+		XSRETURN_IV(-1);
+	}
+	XSRETURN_IV(1);
+}
+
+/* $ib->flush: 0 when everything queued is written, -1 on error. */
+static XS(xs_imsg_flush)
+{
+	dXSARGS;
 
 	if (items != 1)
-		croak("Usage: Stash::imsg_recv(sock)");
-	payload = malloc(STASH_IMSG_MAX);
-	if (payload == NULL)
-		croak("out of memory");
-	rc = stash_imsg_recv((int)SvIV(ST(0)), &type, payload, STASH_IMSG_MAX,
-	    &paylen, &fd);
-	EXTEND(SP, 3);
-	if (rc > 0) {
-		ST(0) = sv_2mortal(newSViv(type));
-		ST(1) = sv_2mortal(newSVpvn((char *)payload, paylen));
-		ST(2) = sv_2mortal(newSViv(fd));
-	} else if (rc == 0) {
-		ST(0) = sv_2mortal(newSViv(-2));
-		ST(1) = sv_2mortal(newSVpv("", 0));
-		ST(2) = sv_2mortal(newSViv(-1));
-	} else {
-		ST(0) = sv_2mortal(newSViv(-1));
-		ST(1) = sv_2mortal(newSVpv("", 0));
-		ST(2) = sv_2mortal(newSViv(-1));
+		croak("Usage: $ib->flush");
+	XSRETURN_IV(imsgbuf_flush(imsg_self(aTHX_ ST(0), "flush")));
+}
+
+/* $ib->read: 1 data read, 0 EOF, -1 error. */
+static XS(xs_imsg_read)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: $ib->read");
+	XSRETURN_IV(imsgbuf_read(imsg_self(aTHX_ ST(0), "read")));
+}
+
+/* $ib->get: () when no complete message is buffered,
+ * (type, data, fd) for one message (fd -1 if none),
+ * (-1, "", -1) on error. The caller owns a returned fd. */
+static XS(xs_imsg_get)
+{
+	dXSARGS;
+	struct imsgbuf *ib;
+	struct imsg imsg;
+	size_t len;
+	int n, fd;
+	SV *data;
+
+	if (items != 1)
+		croak("Usage: $ib->get");
+	ib = imsg_self(aTHX_ ST(0), "get");
+	SP -= items;
+	n = imsgbuf_get(ib, &imsg);
+	if (n == 0) {
+		PUTBACK;
+		return;
 	}
-	free(payload);
-	XSRETURN(3);
+	EXTEND(SP, 3);
+	if (n == -1) {
+		PUSHs(sv_2mortal(newSViv(-1)));
+		PUSHs(sv_2mortal(newSVpvn("", 0)));
+		PUSHs(sv_2mortal(newSViv(-1)));
+		PUTBACK;
+		return;
+	}
+	len = imsg_get_len(&imsg);
+	data = sv_2mortal(newSV(len + 1));
+	SvPOK_on(data);
+	if (len > 0 && imsg_get_data(&imsg, SvPVX(data), len) == -1) {
+		imsg_free(&imsg);
+		PUSHs(sv_2mortal(newSViv(-1)));
+		PUSHs(sv_2mortal(newSVpvn("", 0)));
+		PUSHs(sv_2mortal(newSViv(-1)));
+		PUTBACK;
+		return;
+	}
+	SvCUR_set(data, len);
+	*SvEND(data) = '\0';
+	fd = imsg_get_fd(&imsg);
+	PUSHs(sv_2mortal(newSVuv(imsg_get_type(&imsg))));
+	PUSHs(data);
+	PUSHs(sv_2mortal(newSViv(fd)));
+	imsg_free(&imsg);
+	PUTBACK;
+}
+
+/* $ib->fd: the socket descriptor this buffer reads and writes. */
+static XS(xs_imsg_fd)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: $ib->fd");
+	XSRETURN_IV(imsg_self(aTHX_ ST(0), "fd")->fd);
+}
+
+static XS(xs_imsg_destroy)
+{
+	dXSARGS;
+	struct imsgbuf *ib;
+
+	if (items != 1)
+		croak("Usage: Stash::Imsg::DESTROY(self)");
+	if (!SvROK(ST(0)) || !SvIOK(SvRV(ST(0))))
+		XSRETURN_EMPTY;
+	ib = INT2PTR(struct imsgbuf *, SvIV(SvRV(ST(0))));
+	if (ib != NULL) {
+		imsgbuf_clear(ib);
+		free(ib);
+		sv_setiv(SvRV(ST(0)), 0);
+	}
+	XSRETURN_EMPTY;
 }
 
 static XS(xs_put)
@@ -556,8 +706,13 @@ XS(boot_Stash)
 	(void)items;
 	newXS("Stash::ping", xs_ping, __FILE__);
 	newXS("Stash::init", xs_init, __FILE__);
-	newXS("Stash::imsg_send", xs_imsg_send, __FILE__);
-	newXS("Stash::imsg_recv", xs_imsg_recv, __FILE__);
+	newXS("Stash::Imsg::new", xs_imsg_new, __FILE__);
+	newXS("Stash::Imsg::compose", xs_imsg_compose, __FILE__);
+	newXS("Stash::Imsg::flush", xs_imsg_flush, __FILE__);
+	newXS("Stash::Imsg::read", xs_imsg_read, __FILE__);
+	newXS("Stash::Imsg::get", xs_imsg_get, __FILE__);
+	newXS("Stash::Imsg::fd", xs_imsg_fd, __FILE__);
+	newXS("Stash::Imsg::DESTROY", xs_imsg_destroy, __FILE__);
 	newXS("Stash::put", xs_put, __FILE__);
 	newXS("Stash::put_body", xs_put_body, __FILE__);
 	newXS("Stash::mpu_part_body", xs_mpu_part_body, __FILE__);

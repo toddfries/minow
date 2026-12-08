@@ -55,8 +55,12 @@ use constant {
     STASH_ERR_NOTIMPL => -11,
 };
 
-my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
-die "storage: no config\n" if !defined $type || $type != 1;
+# One imsgbuf on the parent socket (stdin and stdout are both that socket).
+# storage owns the mutable state, so it becomes the hub in a later part;
+# for now it only receives from the parent.
+my $IB = Stash::Imsg->new(fileno(STDIN)) or die "storage: imsgbuf_init: $!\n";
+my ($type, $payload, $fd) = $IB->recv;
+die "storage: no config\n" if !defined $type || $type != Stash::MSG_CONFIG;
 POSIX::close($fd) if defined $fd && $fd >= 0;
 
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, ($payload // "");
@@ -80,18 +84,18 @@ Stash::pledge("stdio rpath wpath cpath inet recvfd") == 0
     or die "storage: pledge: $!";
 
 while (1) {
-    my ($mtype, $body, $cfd) = Stash::imsg_recv(fileno(STDIN));
+    my ($mtype, $body, $cfd) = $IB->recv;
     last if !defined $mtype || $mtype < 0;
-    if ($mtype == 5) {
+    if ($mtype == Stash::MSG_SHUTDOWN) {
         POSIX::close($cfd) if defined $cfd && $cfd >= 0;
         exit 0;
     }
-    if ($mtype == 4) {
+    if ($mtype == Stash::MSG_BODY) {
         print STDERR "storage: BODY frame rejected\n";
         POSIX::close($cfd) if defined $cfd && $cfd >= 0;
         next;
     }
-    if ($mtype != 2) {
+    if ($mtype != Stash::MSG_REQUEST) {
         POSIX::close($cfd) if defined $cfd && $cfd >= 0;
         next;
     }
@@ -99,7 +103,14 @@ while (1) {
         print STDERR "storage: request without client fd\n";
         next;
     }
-    serve($body // "", $cfd);
+    # conn id and peer are reserved; nothing logs them yet.
+    my (undef, undef, undef, $req) = Stash::req_unpack($body);
+    if (!defined $req) {
+        print STDERR "storage: malformed request header\n";
+        POSIX::close($cfd);
+        next;
+    }
+    serve($req, $cfd);
     POSIX::close($cfd);
 }
 

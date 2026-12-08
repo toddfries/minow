@@ -40,16 +40,14 @@ $| = 1;
 binmode(STDIN, ":unix");
 binmode(STDOUT, ":unix");
 
-# Read config from parent via stdin (imsg format: len:4, type:1, payload)
+# One imsgbuf on the parent socket (stdin and stdout are both that socket).
+my $IB = Stash::Imsg->new(fileno(STDIN)) or die "acl: imsgbuf_init: $!\n";
 my $config = "";
 {
-    my $hdr = read_full(4);
-    die "no config header" unless defined $hdr;
-    my ($len) = unpack("N", $hdr);
-    die "bad config length" if !defined $len || $len < 1 || $len > 16384;
-    my $data = read_full($len);
-    die "no config payload" unless defined $data;
-    $config = substr($data, 1);
+    my ($type, $payload, $fd) = $IB->recv;
+    die "acl: no config\n" if !defined $type || $type != Stash::MSG_CONFIG;
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    $config = $payload // "";
 }
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
@@ -73,16 +71,11 @@ Stash::pledge("stdio unix recvfd") == 0 or die "acl: pledge: $!";
 use constant SKEW_MAX => 900;
 
 while (1) {
-    my $hdr = read_full(4);
-    last unless defined $hdr;
-    my ($len) = unpack("N", $hdr);
-    last if !defined $len || $len < 1 || $len > 16384;
-    my $data = read_full($len);
-    last unless defined $data;
-
-    my $type = ord(substr($data, 0, 1));
-    my $payload = substr($data, 1);
-    next unless $type == 2;
+    my ($type, $payload, $fd) = $IB->recv;
+    last if !defined $type || $type < 0;
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    last if $type == Stash::MSG_SHUTDOWN;
+    next unless $type == Stash::MSG_AUTH_REQ;
 
     decide_auth($payload);
 }
@@ -145,17 +138,6 @@ sub load_conf {
     return %cred;
 }
 
-sub read_full {
-    my ($n) = @_;
-    my $buf = "";
-    while (length($buf) < $n) {
-        my $got = sysread(STDIN, my $chunk, $n - length($buf));
-        return if !defined $got || $got == 0;
-        $buf .= $chunk;
-    }
-    return $buf;
-}
-
 sub load_sigv4 {
     my $path;
     for my $p ("$Bin/obj/StashSig.so", "$Bin/StashSig.so") {
@@ -170,18 +152,6 @@ sub load_sigv4 {
     $xs->("StashSig", "0.1");
 }
 
-sub send_frame {
-    my ($type, $data) = @_;
-    my $payload = pack("C a*", $type, $data // "");
-    my $msg = pack("N a*", length($payload), $payload);
-    my $off = 0;
-    while ($off < length($msg)) {
-        my $n = syswrite(STDOUT, $msg, length($msg) - $off, $off);
-        die "acl: write: $!\n" if !defined $n || $n == 0;
-        $off += $n;
-    }
-}
-
 # Leading 'A' so net does not treat this as a storage response.
 sub reply_auth {
     my ($ok, $msg) = @_;
@@ -191,7 +161,8 @@ sub reply_auth {
     } else {
         print STDERR "acl: deny $msg\n";
     }
-    send_frame(3, join("\0", "A", $ok ? "1" : "0", $msg));
+    $IB->send(Stash::MSG_AUTH_REPLY, join("\0", "A", $ok ? "1" : "0", $msg)) == 1
+        or die "acl: imsg send: $!\n";
 }
 
 sub amz_epoch {

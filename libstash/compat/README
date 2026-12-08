@@ -1,0 +1,10 @@
+Vendored OpenBSD imsg (ISC license), from lib/libutil:
+  imsg.c        imsg.c,v 1.44 2026/09/04
+  imsg-buffer.c imsg-buffer.c,v 1.42 2026/09/04
+  imsg.h        imsg.h,v 1.25 2026/09/04
+
+Built ONLY when not on OpenBSD (the Linux dev box). On OpenBSD the
+glue links libc/libutil imsg with -lutil and this directory is unused.
+imsg-compat.h supplies freezero and IOV_MAX for glibc; compile with
+  cc -D_GNU_SOURCE -include compat/imsg-compat.h -Icompat -c compat/imsg.c
+Do not edit the vendored files; re-copy from OpenBSD to update.

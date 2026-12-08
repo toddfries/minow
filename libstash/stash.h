@@ -130,15 +130,10 @@ int stash_write_full(int fd, const void *buf, size_t count);
 struct stash_buf *stash_buf_acquire(void);
 void stash_buf_release(struct stash_buf *buf);
 
-/* One control frame on a stream socket. pass_fd < 0 sends no descriptor.
- * Payload max is STASH_IMSG_MAX-1. Object bytes do not belong here. */
-#define STASH_IMSG_MAX 16384
-int stash_imsg_send(int sock, int type, const void *payload, size_t paylen,
-                    int pass_fd);
-/* 1 = frame, 0 = EOF, -1 = error. *passed_fd is -1 if none.
- * On error any received fd is closed and *passed_fd is -1. */
-int stash_imsg_recv(int sock, int *type, void *buf, size_t cap,
-                    size_t *paylen, int *passed_fd);
+/* Largest imsg payload between objd processes (imsgbuf_set_maxsize adds
+ * the 16-byte header on top); an oversized compose fails with ERANGE.
+ * Object bytes do not belong in imsgs. */
+#define STASH_IMSG_MAX 262144
 
 /* HTTP response framing. extra is "Name: value\r\n" lines or empty. */
 int stash_http_header(int fd, int status, const char *reason,

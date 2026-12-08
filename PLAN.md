@@ -8,7 +8,7 @@ Working through the parent. Object bytes stay in libstash. imsg is control plus 
 
 - Signed PUT, GET, HEAD, DELETE, LIST, and a single Range. A 64 KiB object round-trips.
 - PUT ETag is the MD5 of the bytes. HEAD `Content-Length` is the object size.
-- imsg frame is `[uint32 BE length][uint8 type][payload]`, max 16384. Type 4 BODY is rejected.
+- Framing is imsg(3) via `Stash::Imsg` (libutil on OpenBSD; vendored OpenBSD imsg in `libstash/compat` elsewhere), payload max 262144. Types (stable, `lib/Stash.pm`): 1 CONFIG, 2 AUTH_REQ, 3 AUTH_REPLY, 4 BODY (always rejected), 5 SHUTDOWN, 6 ACK, 7 REQUEST (client fd; 64-byte header reserves a 64-bit connection id and peer address/port).
 - `acl` checks SigV4 via `libstash`. A fake `Authorization` header is 403 and storage is not called. Secret for access key `minow` is `change-me`.
 - The unit test covers CRC64-NVME, a chunked mix, metadata, and the AWS SigV4 example vector.
 

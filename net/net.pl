@@ -48,10 +48,13 @@ die "net: must be started by objd\n" unless $ENV{OBJD_CHILD};
 binmode(STDIN, ":unix");
 binmode(STDOUT, ":unix");
 
+# One imsgbuf on the parent socket (stdin and stdout are both that socket).
+my $IB = Stash::Imsg->new(fileno(STDIN)) or die "net: imsgbuf_init: $!\n";
+
 my $config = "";
 {
-    my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
-    die "net: no config\n" if !defined $type || $type != 1;
+    my ($type, $payload, $fd) = $IB->recv;
+    die "net: no config\n" if !defined $type || $type != Stash::MSG_CONFIG;
     POSIX::close($fd) if defined $fd && $fd >= 0;
     $config = $payload // "";
 }
@@ -99,6 +102,10 @@ my @pending_auth;
 use constant HDR_TIMEOUT => 30;
 use constant HDR_MAX => 8192;
 my %pending_hdr;    # fileno => { sock, buf, start }
+# Reserved request fields (MSG_REQUEST header): connection id and peer.
+# fileno => { id, addr, port }; set at accept, taken at handoff.
+my %conn_info;
+my $conn_seq = 0;
 
 while (1) {
     expire_header_waits($sel);
@@ -112,6 +119,11 @@ while (1) {
                 or print STDERR "net: TCP_NODELAY on client: $!\n";
             # Non-blocking so a short header read returns to select.
             $client->blocking(0);
+            $conn_info{fileno($client)} = {
+                id => ++$conn_seq,
+                addr => $client->peerhost // "",
+                port => $client->peerport // 0,
+            };
             $pending_hdr{fileno($client)} = {
                 sock => $client,
                 buf => "",
@@ -182,17 +194,27 @@ sub read_more_headers {
 }
 
 sub drain_parent {
-    my ($type, $payload, $fd) = Stash::imsg_recv(fileno(STDIN));
-    POSIX::close($fd) if defined $fd && $fd >= 0;
-    if (!defined $type || $type < 0 || $type == 5) {
+    if ($IB->read <= 0) {
         print STDERR "net: parent closed\n";
         exit 0;
     }
-    if ($type == 4) {
+    while (my ($type, $payload, $fd) = $IB->get) {
+        parent_message($type, $payload, $fd);
+    }
+}
+
+sub parent_message {
+    my ($type, $payload, $fd) = @_;
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    if (!defined $type || $type < 0 || $type == Stash::MSG_SHUTDOWN) {
+        print STDERR "net: parent closed\n";
+        exit 0;
+    }
+    if ($type == Stash::MSG_BODY) {
         print STDERR "net: BODY frame rejected\n";
         return;
     }
-    if ($type == 3 && defined $payload && $payload =~ /^A\0/) {
+    if ($type == Stash::MSG_AUTH_REPLY && defined $payload && $payload =~ /^A\0/) {
         my $pend = shift @pending_auth;
         my (undef, $ok) = split /\0/, $payload, 3;
         if (!$pend) {
@@ -367,8 +389,8 @@ sub queue_auth {
         finish_client($sel, $sock);
         return;
     }
-    my $rc = Stash::imsg_send(fileno(STDOUT), 2, $payload, -1);
-    if ($rc != 0) {
+    my $rc = $IB->send(Stash::MSG_AUTH_REQ, $payload, -1);
+    if ($rc != 1) {
         print STDERR "net: auth send: $!\n";
         send_error($sock, 500, "Internal Server Error");
         finish_client($sel, $sock);
@@ -399,8 +421,11 @@ sub handoff {
         $pend->{clen},
         map { "$_=" . $headers->{$_} } sort keys %$headers);
     print STDERR "net: $pend->{op} bucket=$pend->{bucket} key=$pend->{key} clen=$pend->{clen}\n";
-    my $rc = Stash::imsg_send(fileno(STDOUT), 2, $payload, fileno($sock));
-    if ($rc != 0) {
+    my $ci = delete $conn_info{fileno($sock)} // {};
+    my $rc = $IB->send(Stash::MSG_REQUEST,
+        Stash::req_pack($ci->{id}, $ci->{addr}, $ci->{port}, $payload),
+        fileno($sock));
+    if ($rc != 1) {
         print STDERR "net: imsg_send: $!\n";
         send_error($sock, 500, "Internal Server Error");
     }
@@ -490,7 +515,10 @@ sub send_error {
 sub finish_client {
     my ($sel, $sock) = @_;
     my $fn = eval { fileno($sock) };
-    delete $pending_hdr{$fn} if defined $fn;
+    if (defined $fn) {
+        delete $pending_hdr{$fn};
+        delete $conn_info{$fn};
+    }
     $sel->remove($sock) if $sel && $sel->exists($sock);
     close $sock;
 }

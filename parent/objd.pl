@@ -15,7 +15,7 @@
 
 # objd - Minimal Object Works parent daemon
 # ISC License
-# Forwards control imsg frames and, with SCM_RIGHTS, one client fd.
+# Forwards imsg(3) messages and, with SCM_RIGHTS, one client fd.
 # Object bytes are not read here.
 
 use strict;
@@ -49,7 +49,7 @@ my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
 my $POOL_COUNT = $ENV{OBJD_POOL_COUNT} // 128;
 my $FSYNC_DATA = $ENV{OBJD_FSYNC_DATA} // 1;
 
-# name -> { pid, sock }
+# name -> { pid, sock, ib } (ib is the Stash::Imsg on sock)
 my %children;
 
 $SIG{TERM} = $SIG{INT} = sub { shutdown_all(); exit 0; };
@@ -57,7 +57,7 @@ $SIG{CHLD} = sub { reap_children() };
 $SIG{HUP}  = sub { reload_config() };
 
 # One duplex socketpair per child. stdin and stdout in the child are
-# both this socket, so SCM_RIGHTS can ride with the control frame.
+# both this socket, so SCM_RIGHTS can ride with the imsg(3) message.
 sub create_socketpair {
     socketpair(my $parent, my $child, AF_UNIX, SOCK_STREAM, 0)
         or die "socketpair: $!";
@@ -89,14 +89,19 @@ sub launch_child {
     }
 
     close $child_sock;
-    $children{$name} = { pid => $pid, sock => $parent_sock };
+    my $ib = Stash::Imsg->new(fileno($parent_sock))
+        or die "imsgbuf_init $name: $!";
+    $children{$name} = { pid => $pid, sock => $parent_sock, ib => $ib };
     print "Launched $name (pid $pid)\n";
     return $pid;
 }
 
+# Compose and flush one imsg to a child. 1 on success, -1 on error.
+# Stash::Imsg dups fd, so the caller still owns (and closes) its copy.
 sub imsg_send {
-    my ($sock, $type, $data, $fd) = @_;
-    return Stash::imsg_send(fileno($sock), $type, $data // "", $fd // -1);
+    my ($ch, $type, $data, $fd) = @_;
+    return -1 if !$ch || !$ch->{ib};
+    return $ch->{ib}->send($type, $data // "", $fd // -1);
 }
 
 sub forward {
@@ -106,25 +111,31 @@ sub forward {
         POSIX::close($fd) if defined $fd && $fd >= 0;
         return;
     }
-    my $rc = imsg_send($ch->{sock}, $type, $data, $fd);
-    if ($rc != 0) {
+    my $rc = imsg_send($ch, $type, $data, $fd);
+    if ($rc != 1) {
         print STDERR "objd: forward to $label failed: $!\n";
     }
     POSIX::close($fd) if defined $fd && $fd >= 0;
 }
 
-# Type 4 (BODY) is not a data path. A client fd is forwarded, not bytes.
+# MSG_BODY is not a data path. A client fd is forwarded, not bytes.
+# Today the parent is the hub: every child has one socketpair to the
+# parent and the parent routes between them. Later (part B) storage
+# becomes the hub, since it owns the mutable state (buckets, objects,
+# multipart uploads); net/acl/log will then talk to storage and the
+# parent will only supervise and restart.
 sub route_message {
     my ($src_name, $type, $data, $fd) = @_;
     $fd = -1 if !defined $fd;
 
-    if ($type == 4) {
+    if ($type == Stash::MSG_BODY) {
         print STDERR "objd: BODY frame from $src_name rejected\n";
         POSIX::close($fd) if $fd >= 0;
         return;
     }
-    if ($src_name eq "net" && $type == 2) {
-        my ($method) = split /\0/, $data, 2;
+    if ($src_name eq "net" && $type == Stash::MSG_REQUEST) {
+        my (undef, undef, undef, $rest) = Stash::req_unpack($data);
+        my ($method) = split /\0/, $rest // "", 2;
         if (defined $method && ($method eq "PUT" || $method eq "GET" ||
             $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST" ||
             $method eq "MKBUCKET" || $method eq "RMBUCKET" ||
@@ -132,15 +143,21 @@ sub route_message {
             $method eq "MPU_INIT" ||
             $method eq "MPU_PART" || $method eq "MPU_COMPLETE" ||
             $method eq "MPU_ABORT")) {
-            forward($children{storage}, 2, $data, $fd, "storage");
+            forward($children{storage}, Stash::MSG_REQUEST, $data, $fd,
+                "storage");
         } else {
-            forward($children{acl}, 2, $data, -1, "acl");
+            print STDERR "objd: bad request from net dropped\n";
             POSIX::close($fd) if $fd >= 0;
         }
         return;
     }
-    if ($src_name eq "acl" && $type == 3) {
-        forward($children{net}, 3, $data, -1, "net");
+    if ($src_name eq "net" && $type == Stash::MSG_AUTH_REQ) {
+        forward($children{acl}, Stash::MSG_AUTH_REQ, $data, -1, "acl");
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
+    if ($src_name eq "acl" && $type == Stash::MSG_AUTH_REPLY) {
+        forward($children{net}, Stash::MSG_AUTH_REPLY, $data, -1, "net");
         POSIX::close($fd) if $fd >= 0;
         return;
     }
@@ -186,8 +203,7 @@ sub shutdown_all {
     sigprocmask(SIG_BLOCK, $block, $old);
     for my $name (sort keys %children) {
         next unless exists $children{$name};
-        my $sock = $children{$name}{sock};
-        imsg_send($sock, 5, "", -1) if defined $sock;
+        imsg_send($children{$name}, Stash::MSG_SHUTDOWN, "", -1);
     }
     kill TERM => $_ for child_pids();
     sigprocmask(SIG_SETMASK, $old, undef);
@@ -212,7 +228,7 @@ sub reload_config {
     print "Reloading config...\n";
     my $config = build_config();
     for my $name (keys %children) {
-        imsg_send($children{$name}{sock}, 1, $config, -1);
+        imsg_send($children{$name}, Stash::MSG_CONFIG, $config, -1);
     }
 }
 
@@ -259,8 +275,8 @@ drop_privs($USER);
 
 my $config = build_config();
 for my $name (keys %children) {
-    my $rc = imsg_send($children{$name}{sock}, 1, $config, -1);
-    die "config to $name failed: $!\n" if $rc != 0;
+    my $rc = imsg_send($children{$name}, Stash::MSG_CONFIG, $config, -1);
+    die "config to $name failed: $!\n" if $rc != 1;
 }
 
 print "objd running (pid $$)\n";
@@ -284,13 +300,20 @@ while (1) {
         next unless $ch;
         my $sock = $ch->{sock};
         next unless vec($rin, fileno($sock), 1);
-        my ($type, $payload, $fd) = Stash::imsg_recv(fileno($sock));
-        if (!defined $type || $type < 0) {
+        # One read may carry several messages; route them all before the
+        # next select.
+        if ($ch->{ib}->read <= 0) {
             print STDERR "objd: $name closed\n";
-            POSIX::close($fd) if defined $fd && $fd >= 0;
             delete $children{$name};
             next;
         }
-        route_message($name, $type, $payload // "", $fd);
+        while (my ($type, $payload, $fd) = $ch->{ib}->get) {
+            if ($type < 0) {
+                print STDERR "objd: $name: bad imsg\n";
+                delete $children{$name};
+                last;
+            }
+            route_message($name, $type, $payload // "", $fd);
+        }
     }
 }
