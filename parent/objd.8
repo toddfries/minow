@@ -129,6 +129,10 @@ Listen address and port.
 Default: 127.0.0.1:9000
 .It Ev OBJD_USER
 Unprivileged user for child processes.
+Overrides
+.Ic user
+in
+.Xr minow.conf 5 .
 Default: _stash
 .It Ev OBJD_DATA_DIR
 Root directory for bucket data.
@@ -170,6 +174,64 @@ Default: 20
 Directory holding the child programs (net, acl, storage, log), when they
 are not next to the source tree or in /usr/local/libexec/objd.
 .El
+.Sh SETTING PRECEDENCE
+A setting comes from the configuration file
+.Pq Xr minow.conf 5
+first, is overridden by the environment variable, and would be
+overridden by a command-line argument once command-line options are
+wired up (none are yet; a
+.Fl u
+option for the user is proposed and awaits approval).
+A source that is unset or empty does not count.
+Today only
+.Ic user
+follows this order:
+.Ic user
+in the file, then
+.Ev OBJD_USER ,
+then
+.Dv _stash .
+The parent reads
+.Ic user
+from the file at start, before it drops privileges, and passes the
+chosen user to its children.
+.Sh LOGGING
+In the foreground
+.Pq Ev OBJD_FOREGROUND
+every process writes its log lines to standard error, as before.
+.Pp
+When daemonized, the standard output and standard error of the parent,
+and the standard error of net, acl and the storage workers, are a pipe.
+The parent reads the pipe and forwards each line to the log child,
+which sends it to
+.Xr syslog 3
+with ident
+.Dq objd
+and facility
+.Dv daemon .
+The priority is
+.Dv LOG_ERR
+for a line that says error, failed, failure, fatal, died or aborted,
+.Dv LOG_WARNING
+for warning, deny or 503, and
+.Dv LOG_INFO
+otherwise.
+Lines are made printable the same way as the connection log, so one
+message cannot forge another.
+The startup lines printed before backgrounding still go to the terminal
+of the process that started
+.Nm .
+On shutdown the log child is not sent SIGTERM; it stops on the
+shutdown message, after the lines queued before it.
+If the log child is not running, up to 1000 lines wait for it.
+The pipe's write end is non-blocking: if it fills, lines are lost
+rather than blocking a child.
+.Pp
+.Ev OBJD_SYSLOG_FILE
+(regress only) makes the log child append
+.Dq <priority> <line>
+to that file instead of calling
+.Xr syslog 3 .
 .Sh FILES
 .Bl -tag -width /var/minow
 .It Pa /var/minow

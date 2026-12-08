@@ -42,6 +42,8 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <syslog.h>
+#include <fcntl.h>
 
 static void
 hex16(const unsigned char *in, char *out)
@@ -193,6 +195,81 @@ static XS(xs_imsg_queuelen)
 	if (items != 1)
 		croak("Usage: $ib->queuelen");
 	XSRETURN_IV((IV)imsgbuf_queuelen(imsg_self(aTHX_ ST(0), "queuelen")));
+}
+
+/* Syslog sink for the log child in daemon mode.
+ * Stash::syslog_open(ident): openlog(3). On OpenBSD, libc sends with
+ * sendsyslog(2), which the "stdio" pledge allows; no socket is opened.
+ * Stash::syslog_send(pri, line): pri "err", "warning" or "info",
+ * facility daemon. Stash::syslog_close(). */
+static XS(xs_syslog_open)
+{
+	dXSARGS;
+	const char *ident = "objd";
+
+	if (items > 1)
+		croak("Usage: Stash::syslog_open([ident])");
+	if (items == 1 && SvOK(ST(0)))
+		ident = SvPV_nolen(ST(0));
+	openlog(ident, LOG_PID | LOG_NDELAY, LOG_DAEMON);
+	XSRETURN_IV(0);
+}
+
+static XS(xs_syslog_send)
+{
+	dXSARGS;
+	const char *pri = "info", *line = "";
+	int p = LOG_INFO;
+
+	if (items != 2)
+		croak("Usage: Stash::syslog_send(pri, line)");
+	if (SvOK(ST(0)))
+		pri = SvPV_nolen(ST(0));
+	if (SvOK(ST(1)))
+		line = SvPV_nolen(ST(1));
+	if (strcmp(pri, "err") == 0)
+		p = LOG_ERR;
+	else if (strcmp(pri, "warning") == 0)
+		p = LOG_WARNING;
+	syslog(p, "%s", line);
+	XSRETURN_IV(0);
+}
+
+static XS(xs_syslog_close)
+{
+	dXSARGS;
+
+	if (items != 0)
+		croak("Usage: Stash::syslog_close()");
+	closelog();
+	XSRETURN_EMPTY;
+}
+
+/* Stash::set_nonblock(fd): O_NONBLOCK on fd. 0 or -1. */
+static XS(xs_set_nonblock)
+{
+	dXSARGS;
+	int fd, fl;
+
+	if (items != 1)
+		croak("Usage: Stash::set_nonblock(fd)");
+	fd = (int)SvIV(ST(0));
+	fl = fcntl(fd, F_GETFL, 0);
+	if (fd < 0 || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)
+		XSRETURN_IV(-1);
+	XSRETURN_IV(0);
+}
+
+/* Stash::dup2(old, new): dup2. 0 or -1. */
+static XS(xs_dup2)
+{
+	dXSARGS;
+
+	if (items != 2)
+		croak("Usage: Stash::dup2(old, new)");
+	if (dup2((int)SvIV(ST(0)), (int)SvIV(ST(1))) < 0)
+		XSRETURN_IV(-1);
+	XSRETURN_IV(0);
 }
 
 /* Stash::sock_timeouts(fd, secs): SO_RCVTIMEO and SO_SNDTIMEO, so a
@@ -837,6 +914,11 @@ XS(boot_Stash)
 	newXS("Stash::conn_set_close", xs_conn_set_close, __FILE__);
 	newXS("Stash::resp_info", xs_resp_info, __FILE__);
 	newXS("Stash::resp_reset", xs_resp_reset, __FILE__);
+	newXS("Stash::syslog_open", xs_syslog_open, __FILE__);
+	newXS("Stash::syslog_send", xs_syslog_send, __FILE__);
+	newXS("Stash::syslog_close", xs_syslog_close, __FILE__);
+	newXS("Stash::set_nonblock", xs_set_nonblock, __FILE__);
+	newXS("Stash::dup2", xs_dup2, __FILE__);
 	newXS("Stash::pledge", xs_pledge, __FILE__);
 	newXS("Stash::unveil", xs_unveil, __FILE__);
 	XSRETURN_YES;

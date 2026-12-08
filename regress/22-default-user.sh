@@ -74,4 +74,50 @@ if [ -s "$REGRESS_TMPDIR/hits" ]; then
     fail "a 'todd' user name is still in the source"
 fi
 echo "ok: no 'todd' user name in the source (author address and /home/todd paths excepted)"
+
+
+# 5. Precedence (Todd): configuration file, overridden by the
+#    environment (OBJD_USER), overridden by the command line once -u is
+#    wired up (proposed, awaiting Todd's OK).
+ME=$(id -un)
+printf 'credential=minow:change-me\nuser = %s\n' "$ME" > "$REGRESS_TMPDIR/conf-user"
+chmod 600 "$REGRESS_TMPDIR/conf-user"
+user_line() {
+    # user_line OUT: the user objd reports
+    sed -n 's/^User: //p' "$1" | head -1
+}
+rc=0
+(unset OBJD_USER; env OBJD_FOREGROUND=1 OBJD_LISTEN=not-an-address \
+    OBJD_DATA_DIR="$REGRESS_TMPDIR/data" OBJD_CONF="$REGRESS_TMPDIR/conf-user" \
+    OBJD_STARTUP_TIMEOUT=5 perl parent/objd.pl) >"$out" 2>&1 || rc=$?
+[ "$(user_line "$out")" = "$ME" ] || { cat "$out" >&2; fail "user= in the conf: got '$(user_line "$out")', want $ME"; }
+echo "ok: user= in the configuration file is used when OBJD_USER is unset"
+
+rc=0
+(env OBJD_USER=envuser OBJD_FOREGROUND=1 OBJD_LISTEN=not-an-address \
+    OBJD_DATA_DIR="$REGRESS_TMPDIR/data" OBJD_CONF="$REGRESS_TMPDIR/conf-user" \
+    OBJD_STARTUP_TIMEOUT=5 perl parent/objd.pl) >"$out" 2>&1 || rc=$?
+[ "$(user_line "$out")" = "envuser" ] || { cat "$out" >&2; fail "OBJD_USER over user=: got '$(user_line "$out")', want envuser"; }
+echo "ok: OBJD_USER overrides user= in the configuration file"
+
+# An empty OBJD_USER does not override the configuration file.
+rc=0
+(env OBJD_USER= OBJD_FOREGROUND=1 OBJD_LISTEN=not-an-address \
+    OBJD_DATA_DIR="$REGRESS_TMPDIR/data" OBJD_CONF="$REGRESS_TMPDIR/conf-user" \
+    OBJD_STARTUP_TIMEOUT=5 perl parent/objd.pl) >"$out" 2>&1 || rc=$?
+[ "$(user_line "$out")" = "$ME" ] || { cat "$out" >&2; fail "empty OBJD_USER: got '$(user_line "$out")', want $ME"; }
+echo "ok: an empty OBJD_USER leaves user= in effect"
+
+# The chosen user reaches the children: a conf user that is not us and
+# we are not root -> refused before any child starts.
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'credential=minow:change-me\nuser = root\n' > "$REGRESS_TMPDIR/conf-root"
+    rc=0
+    (unset OBJD_USER; env OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19096 \
+        OBJD_DATA_DIR="$REGRESS_TMPDIR/data" OBJD_CONF="$REGRESS_TMPDIR/conf-root" \
+        OBJD_STARTUP_TIMEOUT=5 perl parent/objd.pl) >"$out" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || fail "conf user=root as non-root started"
+    grep -q "Launched" "$out" && fail "children launched before refusal"
+    echo "ok: non-root with user=root in the conf is refused, no children"
+fi
 echo "22-default-user passed"

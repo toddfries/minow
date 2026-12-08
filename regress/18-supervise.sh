@@ -372,15 +372,22 @@ wait_serving || fail "daemon does not serve"
 [ "$(unsigned_code)" = "403" ] || fail "daemon: unsigned not 403"
 
 if [ -r "/proc/$DPID/status" ]; then
-    for fd in 0 1 2; do
+    # stdin /dev/null; stdout and stderr are the capture pipe that the
+    # parent forwards to the log child for syslog (daemon mode).
+    t=$(readlink "/proc/$DPID/fd/0" 2>/dev/null || true)
+    [ "$t" = "/dev/null" ] || fail "daemon fd 0 is '$t', want /dev/null"
+    for fd in 1 2; do
         t=$(readlink "/proc/$DPID/fd/$fd" 2>/dev/null || true)
-        [ "$t" = "/dev/null" ] || fail "daemon fd $fd is '$t', want /dev/null"
+        case "$t" in
+        pipe:*) ;;
+        *) fail "daemon fd $fd is '$t', want the syslog capture pipe" ;;
+        esac
     done
     c=$(readlink "/proc/$DPID/cwd" 2>/dev/null || true)
     [ "$c" = "/" ] || fail "daemon cwd is '$c', want /"
     u=$(sed -n 's/^Umask:[[:space:]]*0*//p' "/proc/$DPID/status")
     [ "$u" = "77" ] || fail "daemon umask is '$u', want 077"
-    echo "ok: daemon: stdio /dev/null, cwd /, umask 077"
+    echo "ok: daemon: stdin /dev/null, stdout/stderr capture pipe, cwd /, umask 077"
 else
     echo "skip: /proc not available; stdio/cwd/umask not checked"
 fi

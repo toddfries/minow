@@ -54,7 +54,9 @@ is reported on standard error and skipped.
 
 Only
 .Ic credential
-is read from the file today.
+and
+.Ic user
+are read from the file today.
 It is read by the access control process while it still runs as root,
 before it drops privileges, so the file can be
 .Dq -rw------- root .
@@ -89,7 +91,9 @@ A warning is logged if the file is group or world accessible.
 .Pp
 The following settings are documented for the planned configuration
 reader.
-They are
+Except
+.Ic user ,
+they are
 .Em not yet read
 from the file; putting one there only logs an unknown variable.
 The defaults shown are the ones objd uses when the environment variable is
@@ -100,6 +104,12 @@ Listen address and port.
 Default: 127.0.0.1:9000
 .It Ic user = Ar username
 Unprivileged user for child processes.
+Read by the objd parent.
+Setting precedence: this file first, overridden by
+.Ev OBJD_USER ,
+overridden by a command-line option once one is wired up
+.Pq Fl u
+is proposed and awaits approval.
 Default: _stash
 .It Ic data_dir = Ar path
 Root directory for bucket data.

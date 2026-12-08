@@ -51,7 +51,54 @@ my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "log");
 
-print STDERR "log: started\n";
+# Daemon mode (syslog=1 from the parent): lines go to syslog, ident
+# "objd", facility daemon. Foreground: stderr, as before. The regress
+# hook OBJD_SYSLOG_FILE appends the syslog lines to a file instead
+# (opened before the pledge).
+my $use_syslog = ($cfg{syslog} // "0") eq "1";
+my $SINK;
+if ($use_syslog) {
+    my $hook = $ENV{OBJD_SYSLOG_FILE};
+    if (defined $hook && $hook ne "") {
+        open($SINK, ">>", $hook) or die "log: open $hook: $!\n";
+        $SINK->autoflush(1);
+    } else {
+        Stash::syslog_open("objd");
+    }
+}
+
+# syslog priority from the line, when it is obvious.
+sub line_priority {
+    my ($l) = @_;
+    return "err" if $l =~ /\b(?:error|failed|failure|fatal|died|aborted)\b/i
+        || $l =~ /\b[A-Z][A-Za-z ]*Error\b/;
+    return "warning" if $l =~ /\bwarn(?:ing)?\b/i || $l =~ /\b503\b/
+        || $l =~ /\bdeny\b/;
+    return "info";
+}
+
+sub emit {
+    my ($line) = @_;
+    if (!$use_syslog) {
+        print STDERR "$line\n";
+        return;
+    }
+    # Same sanitizing as the connection log: printable ASCII, \xNN
+    # otherwise, capped, so one message cannot forge another.
+    my $clean = Stash::log_clean($line, 2048);
+    my $pri = line_priority($clean);
+    if ($SINK) {
+        print $SINK "$pri $clean\n";
+    } else {
+        Stash::syslog_send($pri, $clean);
+    }
+}
+
+emit("log: started");
+
+# Stop on MSG_SHUTDOWN from the parent, not on SIGTERM, so lines queued
+# before the shutdown are still written.
+$SIG{TERM} = "IGNORE";
 
 # log only reads and writes its socket and stderr.
 Stash::pledge("stdio") == 0 or die "log: pledge: $!\n";
@@ -64,8 +111,13 @@ while (1) {
     last if !defined $type || $type < 0;
     POSIX::close($fd) if defined $fd && $fd >= 0;
 
-    # Just log it
-    print STDERR "LOG: $payload\n";
+    # MSG_LOG: a stderr line of the parent or another child (daemon
+    # mode). Anything else keeps the old "LOG: " prefix.
+    if ($type == Stash::MSG_LOG) {
+        emit($payload // "");
+    } elsif (($payload // "") ne "") {
+        emit("LOG: " . $payload);
+    }
     last if $type == Stash::MSG_SHUTDOWN;
 
     $IB->send(Stash::MSG_ACK, "1\0OK") == 1 or last;

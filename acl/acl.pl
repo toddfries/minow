@@ -162,6 +162,8 @@ sub load_conf {
         }
         $var =~ s/\s+\z//;
         $val =~ s/\A\s+//;
+        # user= is read by the objd parent (service user).
+        next if $var eq "user";
         if ($var ne "credential") {
             print STDERR "acl: $path:$n: unknown variable '$var', ignored\n";
             next;

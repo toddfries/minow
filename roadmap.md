@@ -221,3 +221,9 @@ document that holds the design.
   decisions on part sizes and hashes (see section 8 of the spec).
   Status: **future work, not scheduled.** See
   [doc/SPEC-OBJECT-FORMAT.md](doc/SPEC-OBJECT-FORMAT.md), section 8.
+- **Command-line `-u USER` for the service user.** Setting precedence
+  (Todd, 2026-12-07): configuration file, overridden by the environment,
+  overridden by command-line arguments. `user=` in `minow.conf` and
+  `OBJD_USER` follow it now (`setting_pick` in `parent/objd.pl`). The
+  `-u` option is proposed and **awaits Todd's OK**; it is not wired up.
+  When approved, pass it as the `cli` argument of `setting_pick`.

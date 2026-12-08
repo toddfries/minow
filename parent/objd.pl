@@ -73,10 +73,60 @@ sub abs_path_of {
 }
 
 # Relative paths become absolute before chdir("/").
+my $CONF_FH;
+my $foreground = $ENV{OBJD_FOREGROUND} // 0;
+my $DAEMON = (defined $foreground && $foreground ne "" && $foreground ne "0") ? 0 : 1;
+
+# Daemon mode: the parent's and the children's stderr is a pipe that the
+# parent reads and forwards to the log child (MSG_LOG), which sends it to
+# syslog. Without this those lines went to /dev/null.
+my ($ERR_R, $ERR_W);
+my $err_buf = "";
+my @err_pending;       # lines waiting for a log child that is not ready
+my $ERR_PENDING_MAX = 1000;
 my $CONF_PATH = abs_path_of($ENV{OBJD_CONF} // "/etc/minow.conf");
 $ENV{OBJD_CONF} = $CONF_PATH;
 my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
-my $USER = $ENV{OBJD_USER} // "_stash";
+# Setting precedence (Todd, 2026-12-07): the configuration file first,
+# overridden by the environment, overridden by command-line arguments
+# once those are wired up. A source that is unset or empty does not
+# count. TODO(cli): Todd proposed -u for the user and has not approved it
+# yet; when he does, pass it as the first (cli) argument below.
+sub setting_pick {
+    my ($cli, $env, $conf, $default) = @_;
+    for my $v ($cli, $env, $conf) {
+        return $v if defined $v && $v ne "";
+    }
+    return $default;
+}
+
+# Read as root by acl at its first start; a restarted acl cannot open
+# it, so it inherits this descriptor. The parent reads user= from it.
+open($CONF_FH, "<", $CONF_PATH) or $CONF_FH = undef;
+
+# Settings the parent takes from the configuration file (acl reads
+# credential= itself). Same syntax as acl: var=val, # comments.
+sub read_conf_settings {
+    my %s;
+    return %s if !$CONF_FH;
+    seek($CONF_FH, 0, 0);
+    while (my $line = <$CONF_FH>) {
+        $line =~ s/\r?\n\z//;
+        $line =~ s/\A\s+//;
+        $line =~ s/\s+\z//;
+        next if $line eq "" || $line =~ /\A#/;
+        my ($var, $val) = split /=/, $line, 2;
+        next if !defined $val;
+        $var =~ s/\s+\z//;
+        $val =~ s/\A\s+//;
+        $s{user} = $val if $var eq "user";
+    }
+    seek($CONF_FH, 0, 0);
+    return %s;
+}
+my %CONF = read_conf_settings();
+my $CLI_USER;    # TODO(cli): -u, awaiting Todd's OK
+my $USER = setting_pick($CLI_USER, $ENV{OBJD_USER}, $CONF{user}, "_stash");
 my $DATA_DIR = join(":", map { abs_path_of($_) }
     grep { $_ ne "" } split(/:/, $ENV{OBJD_DATA_DIR} // "/var/minow"));
 my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
@@ -140,7 +190,6 @@ my ($starting, $shutting_down) = (1, 0);
 # AUTH requests forwarded to acl that net has not seen an answer to, and
 # replies still to come for a net that has since been restarted.
 my ($auth_pending, $auth_discard) = (0, 0);
-my $CONF_FH;
 
 # Signal handlers only set flags; the main loop acts on them, so a signal
 # never changes %children while the loop is reading it.
@@ -467,6 +516,7 @@ sub route_message {
         $children{$src_name}{ready} = 1 if $data =~ /\AR\0/ && $children{$src_name};
         POSIX::close($fd) if $fd >= 0;
         dispatch() if is_storage($src_name);
+        flush_log_pending() if $src_name eq "log";
         return;
     }
     if ($type == Stash::MSG_BODY) {
@@ -642,6 +692,51 @@ sub restart_child {
 }
 
 # One select pass: start due restarts, read ready children, notice dead ones.
+# Lines from the stderr pipe, split on newlines; a partial last line
+# waits for the rest (bounded).
+sub collect_stderr {
+    my $got = "";
+    while (1) {
+        my $n = sysread($ERR_R, my $b, 65536);
+        last if !defined $n || $n == 0;
+        $got .= $b;
+        last if length($got) > 1 << 20;
+    }
+    return if $got eq "";
+    $err_buf .= $got;
+    while ((my $i = index($err_buf, "\n")) >= 0) {
+        my $line = substr($err_buf, 0, $i, "");
+        substr($err_buf, 0, 1, "");
+        log_line($line);
+    }
+    if (length($err_buf) > 65536) {
+        log_line($err_buf);
+        $err_buf = "";
+    }
+}
+
+sub log_line {
+    my ($line) = @_;
+    return if $line eq "";
+    my $log = $children{log};
+    if ($log && $log->{ready} && !@err_pending &&
+        imsg_send($log, Stash::MSG_LOG, $line, -1) == 1) {
+        return;
+    }
+    push @err_pending, $line;
+    shift @err_pending while @err_pending > $ERR_PENDING_MAX;
+}
+
+sub flush_log_pending {
+    return if !@err_pending;
+    my $log = $children{log};
+    return if !$log || !$log->{ready};
+    while (@err_pending) {
+        last if imsg_send($log, Stash::MSG_LOG, $err_pending[0], -1) != 1;
+        shift @err_pending;
+    }
+}
+
 sub service_children {
     my ($maxwait) = @_;
     my $now = Time::HiRes::time();
@@ -665,12 +760,15 @@ sub service_children {
         vec($win, fileno($children{$name}{sock}), 1) = 1
             if $children{$name}{ib}->queuelen > 0;
     }
+    vec($rin, fileno($ERR_R), 1) = 1 if $ERR_R;
     my $n = select($rin, $win, undef, $wait);
     # select returns -1 (not undef) on error, e.g. EINTR from a signal.
     if (!defined $n || $n < 0) {
         return if $!{EINTR};
         die "select: $!";
     }
+    collect_stderr() if $ERR_R && vec($rin, fileno($ERR_R), 1);
+    flush_log_pending();
     for my $name (@names) {
         my $ch = $children{$name} or next;
         if (!$ch->{reaped}) {
@@ -697,12 +795,25 @@ sub service_children {
 }
 
 sub shutdown_all {
+    if ($ERR_R) {
+        # The children are about to be stopped; take what they logged
+        # before the "Shutting down..." line of this process.
+        collect_stderr();
+    }
     print "Shutting down...\n";
+    if ($ERR_R) {
+        collect_stderr();
+        log_line($err_buf) if $err_buf ne "";
+        $err_buf = "";
+        flush_log_pending();
+    }
     $shutting_down = 1;
     for my $name (sort keys %children) {
         imsg_send($children{$name}, Stash::MSG_SHUTDOWN, "", -1);
     }
-    kill TERM => $_ for child_pids();
+    # The log child is not sent SIGTERM: it stops on MSG_SHUTDOWN, after
+    # the MSG_LOG lines queued before it (daemon mode syslog).
+    kill TERM => $_ for grep { $_ != ($children{log}{pid} // -1) } child_pids();
     # Give them up to two seconds, then KILL what is left.
     for (1 .. 20) {
         for my $name (keys %children) {
@@ -729,6 +840,7 @@ sub build_config {
         "pool_count=$POOL_COUNT",
         "fsync_data=$FSYNC_DATA",
         "io_timeout=$IO_TIMEOUT",
+        "syslog=" . ($DAEMON ? 1 : 0),
         ""
     );
 }
@@ -797,8 +909,16 @@ sub daemonize {
     $IS_CHILD = 0;
     umask 077;
     open STDIN, "<", "/dev/null" or POSIX::_exit(1);
-    open STDOUT, ">", "/dev/null" or POSIX::_exit(1);
-    open STDERR, ">&", \*STDOUT or POSIX::_exit(1);
+    # stdout and stderr: the capture pipe (syslog through the log child). The write
+    # end is non-blocking, so a log child that stops reading can never
+    # block a child that logs; lines are lost instead.
+    pipe($ERR_R, $ERR_W) or POSIX::_exit(1);
+    Stash::set_nonblock(fileno($ERR_W));
+    Stash::set_nonblock(fileno($ERR_R));
+    open STDERR, ">&", $ERR_W or POSIX::_exit(1);
+    STDERR->autoflush(1);
+    open STDOUT, ">&", $ERR_W or POSIX::_exit(1);
+    STDOUT->autoflush(1);
     return $w;
 }
 
@@ -810,9 +930,6 @@ sub handshake_send {
 }
 
 sub startup {
-    # Read as root by acl at its first start; a restarted acl cannot open
-    # it, so it inherits this descriptor.
-    open($CONF_FH, "<", $CONF_PATH) or $CONF_FH = undef;
     for my $name (@CHILD_ORDER) {
         launch_child($name);
     }
@@ -850,8 +967,7 @@ for my $name (@CHILD_ORDER) {
         or die "objd: cannot find the $role program (set OBJD_LIBEXEC)\n";
 }
 
-my $foreground = $ENV{OBJD_FOREGROUND} // 0;
-my $HS = $foreground ? undef : daemonize();
+my $HS = $DAEMON ? daemonize() : undef;
 
 # Process title "objd: parent", after backgrounding. Children are exec'd
 # and set their own role at the start of their run.

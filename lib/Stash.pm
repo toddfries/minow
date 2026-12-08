@@ -70,6 +70,8 @@ use constant {
                           # fd; payload = req_pack header + op fields
     MSG_DONE       => 8,  # storage -> parent -> net: response finished,
                           # "conn_hex\0reqno\0keep" (keep 1: keep-alive)
+    MSG_LOG        => 9,  # parent -> log (daemon mode): one stderr line
+                          # from the parent or another child
 };
 
 # Fixed 64-byte header at the front of every MSG_REQUEST (and, since the
