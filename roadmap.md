@@ -205,3 +205,19 @@ document that holds the design.
   reader release, writer release, scrub, sealed bucket; rollback via
   `stashctl unconvert`. Status: **DRAFT spec, awaiting Todd's review.**
   See [doc/SPEC-OBJECT-FORMAT.md](doc/SPEC-OBJECT-FORMAT.md).
+- **Streaming read, queue, write pipeline.** A pipeline that reads a
+  body, queues its chunks and writes them, instead of one serialized
+  read-then-write per request. Settled by Todd: the client gets 200
+  only after `fsync(file)` succeeds, followed by the rename and a
+  directory `fsync`. To start, chunks are copied between processes via
+  `imsg`. Custody across long delays (the Deimos case) is left for a
+  future design session. Status: **future work, not scheduled.**
+- **Parallel transfers and listings.** Remove the serialized storage
+  bottleneck so that file transfers, directory listings and similar work
+  run in parallel. For out-of-order multipart parts: a sparse file with
+  `pwrite` at the part's offset, and Complete becomes a rename. Use
+  `pwrite`, not `mmap`: a full disk or I/O error then comes back as an
+  error instead of a `SIGBUS` in a worker. Out-of-order uploads need
+  decisions on part sizes and hashes (see section 8 of the spec).
+  Status: **future work, not scheduled.** See
+  [doc/SPEC-OBJECT-FORMAT.md](doc/SPEC-OBJECT-FORMAT.md), section 8.

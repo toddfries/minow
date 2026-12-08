@@ -4,6 +4,19 @@
 Written 2026-12-07 against master `2971e4e`. Design only. No code, no
 format change, no on-disk change comes with this commit.
 
+**Revision 2 (2026-12-07, 21:03 CT).** Todd answered four of the open
+questions (t641u):
+
+| Answer | Where it lands |
+|---|---|
+| Start with a 1024-byte header, two copies A and B; a future version may shrink it; keep the header-size field so it can | 2.6, 3.1 |
+| Content-Type and user metadata are in scope for v1 | 4 |
+| SHA-512 is filled in by the scrub, not computed inline at PUT | 3.2, 7.4 |
+| store0's `/var/minow` (sd1a, about 1 TiB): fsize 8192, bsize 65536, cpg 52270 | 2.1, 2.4 |
+
+The cost tables in 2.4 are redone with store0's geometry; the fsize 2048
+table stays as the small-disk case. Open questions are renumbered.
+
 Request (Todd, t638u): one file per object, `<fixed-size versioned
 header><object bytes>`, replacing `file` + `file.meta`. Metadata changes
 are made in place (pwrite or mmap) into the header without truncating
@@ -95,7 +108,8 @@ Findings worth knowing before designing on top of it:
   CRC64-NVME. (SHA-256 is computed during PUT only to verify
   SigV4's payload hash, then dropped.) Whatever a client sent beyond
   that is lost today. The new format therefore has to *add* variable
-  metadata, not merely carry it across. Open question 6.
+  metadata, not merely carry it across. Todd decided v1 stores them
+  (section 4).
 - **Version.** Version 1 of `STSH` is the only version. The legacy
   reader is strict (magic and version must match), which is useful: an
   old `.meta` can never be confused with a future one.
@@ -165,12 +179,22 @@ etag) comes from a separate `open` of the `.meta`.
   another 56.
 - Page size is 4096 on amd64 and arm64 (`param.h`). Some other
   architectures differ **(assumed for them)**.
+- An indirect block is a full block. Logical blocks 0 to 11 are direct;
+  logical block 12 and beyond are reached through an indirect block,
+  which is allocated when the file first grows past the 12 direct blocks
+  (`ufs_getlbns`, `sys/ufs/ufs/ufs_bmap.c`). With 64 KiB blocks that
+  indirect block costs another 64 KiB.
 
-**(assumed)** Todd's store0 filesystem uses the default fsize 2048
-(partition of 128 GiB or less) and FFS2. I can't see store0. To confirm
-there, run `dumpfs -m /mnt/point | head` (it prints the `newfs` line with
-`-b` and `-f`) or `disklabel sd0 | grep fsize`, and `df -i`. Everything in
-this section is recomputable for another fsize from the table in 2.4.
+**store0 (from Todd's `disklabel sd1`, t641u).** Partition `sd1a`, 4.2BSD,
+mounted on `/var/minow`, 2,147,485,632 sectors of 512 bytes, about 1 TiB:
+**fsize 8192, bsize 65536**, cpg 52270. Eight fragments per block. The
+data there is on FFS; FFS2 is assumed, since `newfs` picks FFS2 by
+default for a file system this size (`sbin/newfs/newfs.c`). It does not
+change the numbers below. The 12 direct blocks are **768 KiB**, and a file
+larger than that always ends in a whole 64 KiB block.
+
+The fsize 2048 tables below are kept as the small-disk case (a partition
+of 128 GiB or less, where `disklabel` picks the 2048 default).
 
 ### 2.2 What "padding" means here
 
@@ -205,7 +229,7 @@ hashes (220 bytes).
 | 2048 | A and B, 1024 each | 1024 | 664 | 620 | 700 | 1024 | 1644 |
 | 4096 | A and B, 2048 each | 2048 | 1688 | 1644 | 1724 | 2048 | 3692 |
 | fragment size (2048 default) | same as the 2048 row | | | | | | |
-| fragment size (4096 or 8192 on big partitions) | the 4096 row, or A/B at 4096 each | | | | | | |
+| fragment size (8192 on store0; 4096 on partitions of 128 to 512 GiB) | the 4096 row, or A/B at 4096 each | | | | | | |
 
 Notes on the rows:
 
@@ -224,71 +248,111 @@ Notes on the rows:
 
 ### 2.4 On-disk cost for small objects against today's two files
 
-Bytes allocated by FFS2, data plus metadata, for an object of `S` data
-bytes. "Today" is the data file (rounded to fragments, or whole blocks
-beyond 12 blocks) plus a `.meta` of about 100 bytes (one fragment).
-The single-file columns are the file of size `H + S`, rounded the same
-way. The model is the rule in 2.1 and ignores indirect blocks, which cost
-the same in both forms. **(computed from the verified rules; not
-measured on a real FFS.)**
+Bytes allocated by FFS, data plus metadata plus any indirect block, for
+an object of `S` data bytes. "Today" is the data file plus a `.meta` of
+about 100 bytes (one fragment). The single-file columns are the file of
+size `H + S`. A file is rounded up to fragments while it fits in the 12
+direct blocks (768 KiB at store0's 64 KiB block); past that, its tail is
+a whole block and it also holds one indirect block. Indirect blocks are
+counted here (they were left out of revision 1). **(computed from the
+verified FFS rules; not measured on a real FFS.)**
 
-**fsize 2048, block 16384 (the default, assumed for store0):**
+**store0: fsize 8192, block 65536 (sd1a, about 1 TiB; from Todd's
+disklabel):**
 
-| Data `S` | Today (2 files) | H=512 | H=1024 | H=2048 | H=4096 |
+| Data `S` | Today (2 files) | H=512 | **H=1024** | H=2048 | H=4096 |
 |---|---|---|---|---|---|
-| 0 | 2048 | 2048 | 2048 | 2048 | 4096 |
-| 100 | 4096 | 2048 | 2048 | 4096 | 6144 |
-| 1000 | 4096 | 2048 | 2048 | 4096 | 6144 |
-| 1500 | 4096 | 2048 | 4096 | 4096 | 6144 |
-| 2000 | 4096 | 4096 | 4096 | 4096 | 6144 |
-| 3000 | 6144 | 4096 | 4096 | 6144 | 8192 |
-| 4096 | 6144 | 6144 | 6144 | 6144 | 8192 |
-| 10000 | 12288 | 12288 | 12288 | 12288 | 14336 |
-| 100000 | 102400 | 102400 | 102400 | 102400 | 104448 |
-| 1048576 | 1050624 | 1064960 | 1064960 | 1064960 | 1064960 |
+| 0 (empty object) | 8192 | 8192 | **8192** | 8192 | 8192 |
+| 1 to 4096 | 16384 | 8192 | **8192** | 8192 | 8192 |
+| 4097 to 6144 | 16384 | 8192 | **8192** | 8192 | 16384 |
+| 6145 to 7168 | 16384 | 8192 | **8192** | 16384 | 16384 |
+| 7169 to 7680 | 16384 | 8192 | **16384** | 16384 | 16384 |
+| 7681 to 8192 | 16384 | 16384 | **16384** | 16384 | 16384 |
+| 8193 to 15360 | 24576 | 16384 | **16384** | 16384 | 16384 |
+| 15361 to 15872 | 24576 | 16384 | **24576** | 24576 | 24576 |
+| 15873 to 16384 | 24576 | 24576 | **24576** | 24576 | 24576 |
+| 100000 | 114688 | 106496 | **106496** | 106496 | 106496 |
+| 786432 (768 KiB, exactly 12 blocks) | 794624 | 917504 | **917504** | 917504 | 917504 |
+| 786433 | 925696 | 917504 | **917504** | 917504 | 917504 |
+| 1048576 (1 MiB) | 1122304 | 1179648 | **1179648** | 1179648 | 1179648 |
+| 8388608 (8 MiB) | 8462336 | 8519680 | **8519680** | 8519680 | 8519680 |
 
-**fsize 4096, block 32768 (partitions over 128 GiB):**
+The 786432 row: today is 12 blocks of data (786432) plus the 8192-byte
+`.meta`; the single file is 13 blocks (851968) plus one indirect block
+(65536). The 786433 row: today the data file itself needs the 13th block
+and the indirect block, plus the `.meta`.
 
-| Data `S` | Today (2 files) | H=512 | H=1024 | H=2048 | H=4096 |
+**Small-disk case: fsize 2048, block 16384:**
+
+| Data `S` | Today (2 files) | H=512 | **H=1024** | H=2048 | H=4096 |
 |---|---|---|---|---|---|
-| 0 | 4096 | 4096 | 4096 | 4096 | 4096 |
-| 100 to 2000 | 8192 | 4096 | 4096 | 4096 | 8192 |
-| 3000 | 8192 | 4096 | 4096 | 8192 | 8192 |
-| 4096 | 8192 | 8192 | 8192 | 8192 | 8192 |
-| 10000 | 16384 | 12288 | 12288 | 12288 | 16384 |
-| 100000 | 106496 | 102400 | 102400 | 102400 | 106496 |
-| 1048576 | 1052672 | 1081344 | 1081344 | 1081344 | 1081344 |
+| 0 (empty object) | 2048 | 2048 | **2048** | 2048 | 4096 |
+| 1 to 1024 | 4096 | 2048 | **2048** | 4096 | 6144 |
+| 1025 to 1536 | 4096 | 2048 | **4096** | 4096 | 6144 |
+| 1537 to 2048 | 4096 | 4096 | **4096** | 4096 | 6144 |
+| 4096 | 6144 | 6144 | **6144** | 6144 | 8192 |
+| 100000 | 102400 | 102400 | **102400** | 102400 | 104448 |
+| 196608 (192 KiB, exactly 12 blocks) | 198656 | 229376 | **229376** | 229376 | 229376 |
+| 1048576 (1 MiB) | 1067008 | 1081344 | **1081344** | 1081344 | 1081344 |
+
+Todd's quick math, checked against these tables (store0):
+
+- **"Today's small object costs at least 2 x 8 KiB = 16 KiB."** True for
+  every non-empty object. **Exception: an empty object (S = 0)** has a
+  zero-byte data file, which FFS gives no blocks, so today it costs only
+  the 8 KiB `.meta` fragment, the same as the single file. Empty objects
+  break even.
+- **"The single file holds data up to 7168 B in one 8 KiB fragment."**
+  True: 1024 + 7168 = 8192. It covers 1 to 7168 bytes.
+- **"7168 to 8192 B breaks even."** Almost: **7168 itself saves** a
+  fragment (8192 against 16384). The break-even band is **7169 to 8192**.
+  There is a second saving band just above it, 8193 to 15360, where the
+  single file is 16 KiB and today is 24 KiB (data takes two fragments
+  plus the `.meta` fragment). The pattern repeats at every fragment
+  boundary inside the 12 direct blocks: the single file saves one
+  fragment for `S` in `(k*8192, k*8192 + 7168]` and breaks even for
+  `(k*8192 + 7168, (k+1)*8192]`.
+- **"A large object that is a multiple of 64 KiB past the 12 direct
+  blocks pays one extra 64 KiB block instead of the 8 KiB `.meta`."**
+  True for the data blocks at every block multiple above 768 KiB, and
+  **understated at exactly 768 KiB**: there the data file is exactly the
+  12 direct blocks, and the single file, 1024 bytes longer, needs logical
+  block 12, which also allocates the **indirect block** (another
+  64 KiB). So at exactly 768 KiB the single file costs **128 KiB more in
+  blocks against today's 8 KiB `.meta`** (917504 against 794624). At
+  larger multiples (1 MiB, 8 MiB, ...) both forms already have the
+  indirect block, and the extra cost is one 64 KiB block against the
+  8 KiB `.meta`: **56 KiB more**. Just above such a boundary (`S` =
+  786433) the single file is *smaller* than today by the 8 KiB `.meta`
+  fragment.
 
 What the numbers say:
 
-- **The block saving window is `S <= fsize - H`.** At the default fsize
-  2048, a 1024-byte header saves a full fragment (50%) for objects up to
-  1024 bytes, and breaks even from 1025 to 2048. A 2048-byte header
-  (equal to the fragment size) saves *no blocks at all*: it only trades
-  two inodes for one. A 4096-byte header is worse than today for every
-  small object (it costs two fragments before any data).
-- **1024 is exactly half of the smallest default fragment**, so a
-  header plus up to 1024 bytes of data still fits in one fragment on the
-  default filesystem. On the bigger fsizes it is a quarter or an eighth
-  of a fragment, and the window grows (up to 3072 at fsize 4096).
-- **Large objects pay a small, fixed cost.** Beyond 12 blocks the tail is
-  a whole block, so a block-aligned object (exactly 1 MiB, or
-  8 MiB multipart-assembled objects) takes one extra whole block with any
-  header: 16 KiB at the default against today's 2 KiB `.meta` fragment. A
-  non-aligned large object gains `H` on average, against `fsize` today:
-  about -1 KiB to +1 KiB, which is noise. This is the one case where the
-  new format is worse, and no `H` fixes it short of `H = 0`.
-- **Inodes are the bigger win.** Every object saves one inode (256 bytes
-  of inode table) and one directory entry (about 56 bytes for a 40-byte
-  key). At the default density of one inode per 8192 bytes, a store of
-  tiny objects runs out of inodes long before bytes: with two inodes and
-  4096 bytes per object, `ENOSPC` arrives around 25% full; the single
-  file at `H=1024` gets there at the same 25% fill, but with **twice the
-  objects**. (Tuning with `newfs -i` is the operator's lever and is
-  worth a line in the future ops notes.)
-- Example: one million 500-byte objects at fsize 2048. Today 4096 bytes
-  each, 4.1 GB, 2 million inodes. At `H=1024`: 2048 bytes each, 2.0
-  GB, 1 million inodes, 56 MB less directory space.
+- **Saving window on store0: `1 <= S <= 7168`**, half the space of
+  today, for every non-empty object in it. Todd's small-object gain is
+  real and larger than on a small-fragment disk, because the `.meta`
+  costs a whole 8 KiB.
+- **On the small-disk case (fsize 2048)** the window is `1 <= S <= 1024`:
+  a 1024-byte header saves a fragment there too.
+- A 2048-byte header on store0 still fits with up to 6144 bytes of data
+  in one fragment, so it too saves there; it loses that only in the
+  6145 to 7168 range. A 4096-byte header is the same up to 4096.
+- **The one case where the new format is worse** is the block-multiple
+  large object past the 12 direct blocks: 56 KiB more on store0, and
+  120 KiB more at exactly 768 KiB (the indirect block). No `H` fixes it
+  short of `H = 0`, because any header pushes a block-aligned object over
+  the boundary.
+- **Inodes.** Every object saves one inode (256 bytes of inode table)
+  and one directory entry (about 56 bytes for a 40-byte key). `newfs`
+  creates one inode per 4 fragments (`NFPI` is 4,
+  `sbin/newfs/newfs.c`), so at fsize 8192 the default is **one inode per
+  32 KiB** of file-system space, unless `newfs -i` was given. I do not
+  know whether store0 used `-i` **(assumed default)**. At the default: a
+  store of tiny objects runs out of inodes at about **25% fill** today (2 inodes and 16 KiB per object) and at the same **25%**
+  with the single file (1 inode and 8 KiB per object), but with **twice
+  the objects**. Example: one million 500-byte objects on store0. Today
+  16 KiB each, about 16.4 GB, 2 million inodes. Single file: 8 KiB each,
+  about 8.2 GB, 1 million inodes, about 56 MB less directory space.
 
 ### 2.5 Alignment, mmap, sendfile and range GETs
 
@@ -317,12 +381,13 @@ What the numbers say:
   serializes per-vnode writes, so it is correct, just a read-modify-write
   at part seams. Minor, noted so nobody is surprised.
 
-### 2.6 Recommendation: 1024 bytes, two 512-byte copies
+### 2.6 Decision: 1024 bytes, two 512-byte copies (Todd, t641u)
 
-- It is the largest header that still leaves a 1024-byte object in one
-  fragment on the default filesystem (the 50% saving for the smallest
-  objects), and it never costs more than today at any size in tables 2.4
-  except the whole-block case above.
+- **Decided: start with 1024 bytes, copies A and B.** It leaves objects
+  of up to 7168 bytes in one fragment on store0 (the 50% saving for small
+  objects), and up to 1024 bytes on the small-disk case. It never costs
+  more than today at any size in the 2.4 tables except the block-multiple
+  large-object case above.
 - It is the smallest size that holds both copies of the full ten-hash
   table, so it keeps torn-write recovery.
 - **Padding: 108 bytes per copy for a typical object** (36 spare hash
@@ -332,11 +397,19 @@ What the numbers say:
   variable).
 - The cost: 152 bytes of inline variable space, which holds a Content-Type
   and an rclone-style mtime header comfortably and most other things
-  rarely. Anything larger takes the overflow path in section 4. Todd
-  can see in open question 1 what changes if he prefers 2048 and accepts
-  zero block savings.
-- `header_size` is in the header, so a later format can choose another
-  size without breaking readers of this one.
+  rarely. Anything larger takes the overflow path in section 4. Since
+  Content-Type and user metadata are in scope for v1 (section 4), the
+  overflow path is a normal path, not an edge case.
+- **A future version may shrink the header.** The `header_size` and
+  `copy_size` fields are kept for that: every reader finds the data at
+  the header's own `header_size`, never at a compiled-in 1024, so files
+  with different header sizes can coexist. A smaller header cannot be
+  made by truncating in place (data cannot be moved left without a
+  rewrite), so shrinking existing objects would be a scrub conversion
+  like the one in section 7, writing a temp with the smaller header.
+  Shrinking also shrinks the inline variable area (a 512-byte header has
+  no room for two 512-byte copies, section 2.3), which pushes more
+  objects into overflow.
 
 ---
 
@@ -433,16 +506,48 @@ State byte per entry:
 | Value | State | Meaning |
 |---|---|---|
 | 0 | (empty) | not an entry; ends the table |
-| 1 | preferred | the digest reads and scrubs verify first. Exactly one at a time. SHA-512 |
+| 1 | preferred | the digest reads and scrubs verify first. Exactly one at a time: SHA-512 once the scrub has filled it, CRC64-NVME before that |
 | 2 | accepted | present, valid, checked by a scrub, offered to clients that ask (S3 checksum headers) |
 | 3 | retired | kept, no longer trusted or checked; may be dropped later |
 | 4 | pending-scrub | slot reserved, value bytes all zero; the scrub computes it and flips the state to accepted or preferred |
 
-Policy for v1: SHA-512 is the native preferred hash. MD5 (ETag
-compatibility), SHA-1, CRC64-NVME and CRC32/CRC32C stay accepted for
-compatibility. SHA-384 is not used. The new-write default of which
-entries are computed inline versus left pending-scrub is a cost question
-(open question 4).
+Policy for v1: SHA-512 is the native preferred hash **once the scrub has
+filled it**. MD5 (ETag compatibility), SHA-1, CRC64-NVME and CRC32/CRC32C
+stay accepted for compatibility. SHA-384 is not used.
+
+**Decided (Todd, t641u): SHA-512 is filled in by the scrub, not computed
+inline at PUT.** Until the scrub reaches an object, its SHA-512 entry is
+in state pending-scrub, and the reads and scrubs verify with the
+preferred hash that *is* present: CRC64-NVME, which PUT stores today and
+is the one accepted S3 checksum in today's `.meta`. When the scrub fills
+SHA-512 it becomes preferred and CRC64-NVME drops to accepted.
+
+**What PUT computes inline.** Today (`stash_put_body`, `ops.c`;
+`stash_digest_update`, `chunked.c`; verified) every PUT body is fed to
+all of these on the fly:
+
+| Digest | Used today for | Stored today |
+|---|---|---|
+| MD5 | the ETag | yes (`.meta` etag) |
+| CRC64-NVME | the `x-amz-checksum-crc64nvme` response, and trailer checks | yes (`.meta` crc64) |
+| in-tree xxh3-128 mixer | nothing on the wire | yes (`.meta` xxh3_lo/hi) |
+| SHA-256 | verifying the SigV4 payload hash | no |
+| SHA-1, SHA-512, CRC32, CRC32C | verifying a checksum trailer, if the client declared one | no |
+
+So PUT already computes SHA-512 for every body today, and throws the
+result away. This spec reads "not computed inline at PUT" as **not
+stored by PUT**: in the new format PUT leaves the SHA-512 context out of
+its per-chunk work as well, unless a client sent an
+`x-amz-checksum-sha512` trailer, which PUT must check against SHA-512.
+Even then the entry is written as pending-scrub, so the rule is the
+same for every object. Skipping SHA-512 at PUT saves that one hash's
+CPU; the saving is small next to the other digests PUT still runs.
+
+New-format PUT stores inline, consistent with today: the MD5 ETag,
+CRC64-NVME, and the in-tree xxh3-128 value (the last only until the
+question in section 3.4 is settled). SHA-1, SHA-256, CRC32, CRC32C,
+SHA-512 and the true xxHash entries start pending-scrub unless a
+trailer made PUT compute them anyway.
 
 ### 3.3 Byte order of hash values
 
@@ -460,16 +565,20 @@ is not upstream XXH3. Proposal: the scrub recomputes the legacy value
 from the data (it already reads every byte) and checks it against the
 `.meta`, then **discards it** and stores a true XXH3-128 under tag 10 and
 a true XXH3-64 under tag 9. The in-tree mixer stays in the scrub code
-for that one check, and only there. Open question 3.
+for that one check, and only there. Open question 2.
 
 ---
 
 ## 4. Variable metadata
 
-Today none is stored (section 1.2). The v1 format adds S3 user metadata
-(`x-amz-meta-*`, up to 2 KB in S3 per object) and the system headers
-Content-Type, Cache-Control, Content-Disposition, Content-Encoding,
-Content-Language and Expires.
+Today none is stored (section 1.2). **Decided (Todd, t641u): Content-Type
+and user metadata are in scope for v1.** The v1 format stores S3 user
+metadata (`x-amz-meta-*`, up to 2 KB in S3 per object) and the system
+headers Content-Type, Cache-Control, Content-Disposition,
+Content-Encoding, Content-Language and Expires, and returns them on GET
+and HEAD. The 2 KB limit is the sum of the UTF-8 bytes of the
+`x-amz-meta-` names and their values; a PUT over it is rejected 400, as
+S3 does. System headers are not counted in the 2 KB.
 
 ### 4.1 Where it goes
 
@@ -512,6 +621,20 @@ A key of 74 bytes plus its TLV framing is 78 bytes, a Content-Type is
 about 28, an rclone mtime header about 35, so a typical rclone object
 fits inline at 152. A large key or several user headers go to overflow.
 So does anything with user metadata near the 2 KB limit.
+
+**Coverage of the full 2 KB (Todd's check).** The inline area is 152
+bytes, so user metadata up to 2 KB does **not** fit inline and goes to
+the overflow sidecar. The sidecar's own limit is 8 KiB, which holds the
+2 KB of user metadata, the system headers and the key with room to spare
+(2 KB + a few hundred bytes of headers is under 3 KB). The rule is: the
+header holds what fits, the sidecar holds the rest, and a reader joins
+them. Which entries stay inline and which go to the sidecar is a
+placement choice; the simplest is "fill inline in a fixed priority
+order (Content-Type, then user metadata, then the key), overflow the
+rest". An object with a `.meta` sidecar that has the overflow magic is a
+single-file object with overflow, and the detection rule in 6.3 already
+handles it. So the 2 KB is covered by the sidecar, at the cost of a
+second file for those objects only: they lose the one-file saving.
 
 ### 4.2 Consistency of the sidecar
 
@@ -705,7 +828,7 @@ safe only if no bucket can have that name: `bucket_ok` today accepts a
 leading dot. S3 itself forbids a bucket name starting with a dot, so
 the small tightening (refuse new buckets starting with `.`) is part of
 this work. If any exist today, name the marker with a control character
-instead (`key_ok` forbids those). Open question 5.
+instead (`key_ok` forbids those). Open question 3.
 
 ### 6.5 Rollout phases
 
@@ -798,7 +921,7 @@ only), plus true XXH3-128 and XXH3-64 (stored). The remaining S3
 checksums (CRC32, CRC32C, SHA-1, SHA-256, xxhash64) are written as
 **pending-scrub** entries with a zero value and filled in a later,
 lower-priority pass. They are cheap to add later because the header
-update is in place (section 5). Open question 4.
+update is in place (section 5).
 
 Multipart objects: the legacy ETag (18 bytes) is carried over. Part
 boundaries were never recorded, so it cannot be re-derived: the header
@@ -973,49 +1096,38 @@ one sparse file, and Complete becomes a rename. With this format:
 
 ## 10. Open questions for Todd
 
-1. **Header size.** I recommend 1024 (two 512-byte copies). If you would
-   rather have room for more inline metadata and accept zero block
-   savings on small objects, 2048 (two 1024-byte copies, 664 inline
-   bytes) is the next step, and it still saves the second inode and
-   directory entry. If you do not want torn-write protection and want
-   the leanest file, 512 single-copy leaves the same 152 inline bytes.
-   Which?
-2. **Overflow sidecar name.** I reused `<key>.meta` with a different
-   magic so no new suffix is reserved. The alternative is a new
+Settled since revision 1 (Todd, t641u): old 1 (header size: 1024 with
+A and B, a future version may shrink it), old 4 (SHA-512 is filled by
+the scrub), old 6 (Content-Type and user metadata are in scope for v1),
+old 13 (store0's fsize is 8192, bsize 65536). Old 2 and old 3 were not
+answered and stay open, renumbered 1 and 2 below.
+
+1. **Overflow sidecar name** (was 2). I reused `<key>.meta` with a
+   different magic so no new suffix is reserved. The alternative is a new
    reserved suffix, which could collide with an existing key.
    Is reusing `.meta` okay?
-3. **The in-tree xxh3.** Recompute and store true XXH3-128 and XXH3-64
-   during conversion, and drop the in-tree value after the one verifying
-   pass (my proposal)? Or carry the in-tree value under its own tag, which
-   needs an eleventh slot?
-4. **Which hashes at PUT.** Inline: MD5, CRC64-NVME, SHA-512, XXH3-128,
-   plus whatever the client declared in its checksum trailer; everything
-   else pending-scrub. SHA-512 costs CPU on every PUT. Agree, or compute
-   fewer inline and fill SHA-512 in the scrub?
-5. **Bucket names.** Refuse new bucket names that start with `.` (S3
-   forbids them) so the sealed marker can live at the data-directory
+2. **The in-tree xxh3** (was 3). Recompute and store true XXH3-128 and
+   XXH3-64 during conversion, and drop the in-tree value after the one
+   verifying pass (my proposal)? Or carry the in-tree value under its own
+   tag, which needs an eleventh slot?
+3. **Bucket names** (was 5). Refuse new bucket names that start with `.`
+   (S3 forbids them) so the sealed marker can live at the data-directory
    root? Do any dot-named buckets exist on store0?
-6. **Content-Type and user metadata are not stored today.** Are they in
-   scope for this format version (new GET/HEAD response headers, new
-   behavior for clients), or should v1 carry the fields but have the
-   server ignore them at first?
-7. **Scrub placement.** Inside the storage role (my plan), `stashctl
-   scrub --offline`, or both? Offline needs objd stopped.
-8. **Directory fsync.** Today no directory is fsynced. Fix it in the
-   PUT path in the same change (a small cost per PUT), or only in the
-   scrub?
-9. **Key inline or not.** Keep the key in the header when it fits (the
-   object is self-describing for salvage) or always elide it and rely
-   on the path plus `key_crc64`, giving 152 more inline bytes for
+4. **Scrub placement** (was 7). Inside the storage role (my plan),
+   `stashctl scrub --offline`, or both? Offline needs objd stopped.
+5. **Directory fsync** (was 8). Today no directory is fsynced. Fix it in
+   the PUT path in the same change (a small cost per PUT), or only in the
+   scrub? (The streaming-pipeline future item settles the PUT side: the
+   client gets 200 only after fsync(file), rename and directory fsync.)
+6. **Key inline or not** (was 9). Keep the key in the header when it fits
+   (the object is self-describing for salvage) or always elide it and
+   rely on the path plus `key_crc64`, giving 152 more inline bytes for
    metadata?
-10. **Mirror conversion.** Independent per disk (my plan, finds a bad
-    mirror, doubles the hashing) or copy the converted primary?
-    And `--keep-legacy-mirror` as a soak option: wanted?
-11. **Rollback loses headers.** `unconvert` drops Content-Type and user
-    metadata and saves them to a TSV. Acceptable?
-12. **Part table.** Record each multipart object's part sizes (for
-    `GetObject?partNumber=`, and to re-verify the multipart ETag)?
-    It would live in the overflow sidecar and is not designed here.
-13. **store0's real fsize.** Please send `dumpfs -m` or `disklabel`
-    output for the data partitions, so the tables in section 2.4 can
-    be restated with a verified number instead of an assumed 2048.
+7. **Mirror conversion** (was 10). Independent per disk (my plan, finds a
+   bad mirror, doubles the hashing) or copy the converted primary?
+   And `--keep-legacy-mirror` as a soak option: wanted?
+8. **Rollback loses headers** (was 11). `unconvert` drops Content-Type
+   and user metadata and saves them to a TSV. Acceptable?
+9. **Part table** (was 12). Record each multipart object's part sizes
+   (for `GetObject?partNumber=`, and to re-verify the multipart ETag)?
+   It would live in the overflow sidecar and is not designed here.
