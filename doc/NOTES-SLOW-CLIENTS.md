@@ -1,8 +1,10 @@
 # Slow clients and long requests: two problems, proposed fixes
 
-Status: proposal, not built. Written 2026-12-08 for Todd and for whoever
-picks this up (grok-build or a later pass). Line numbers are as of
-`9063b3d`. Decisions still open are marked **DECIDE**.
+Status: Problem 1 is built (idle-since-last-byte timers, max_conns,
+CompleteMultipartUpload 200 + spaces and a 24h done-marker). Problem 2
+is still a proposal. Written 2026-12-08; timers landed 2026-12-08.
+Line numbers in the "today" tables were as of `9063b3d`. Decisions
+still open are marked **DECIDE**.
 
 Guiding principle (Todd): if a TCP connection is alive and has moved data
 recently (on the order of 5-10 minutes), do not kill it just because it is
@@ -64,6 +66,15 @@ already "since last byte" but at 60s it is short for bad links.
    ETag; `max_conns` overflow gets 503.
 
 Size: one bounded pass. No architecture change.
+
+Landed: `io_idle` default 300s (`OBJD_IO_TIMEOUT`, `io_timeout=`),
+`keepalive_idle` default same (`OBJD_KEEPALIVE_IDLE`), `max_conns`
+default 1024 (`OBJD_MAX_CONNS`). Header and keep-alive idle are
+seconds since the last byte. Complete writes 200 then spaces every
+10s (`STASH_TEST_HEARTBEAT_S` in regress), then the XML; a second
+Complete of the same upload id returns the stored ETag for 24h
+(`STASH_COMPLETE_DONE_S`). `regress/24-idle.sh` covers trickle
+headers, silence, max_conns 503, and a trickled PUT body.
 
 ---
 

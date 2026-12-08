@@ -74,7 +74,7 @@ my $buf_size = $cfg{buf_size} // 65536;
 my $pool_count = $cfg{pool_count} // 128;
 my $fsync_data = $cfg{fsync_data} // 1;
 my $io_timeout = ($cfg{io_timeout} // "") =~ /\A[1-9][0-9]*\z/
-    ? $cfg{io_timeout} : 60;
+    ? $cfg{io_timeout} : 300;
 my $rc = Stash::init($data_dir, $buf_size, $pool_count, $fsync_data);
 die "storage: stash_init failed: $rc\n" if $rc != STASH_OK;
 print STDERR "storage: started, data_dir=$data_dir\n";
@@ -135,7 +135,8 @@ while (1) {
     # body (the rest of the body may still be on the wire).
     my $has_body = ($method // "") =~ /\A(?:PUT|MPU_PART|MPU_COMPLETE)\z/;
     my $keep = !$close_after && !$broken && $status
-        && !($has_body && $status >= 400);
+        && !($has_body && $status >= 400)
+        && !Stash::conn_is_close();
     my $ms = int((Time::HiRes::time() - $t0) * 1000);
     print STDERR "storage: " . Stash::req_label($cid, $reqno) . " "
         . Stash::log_clean($log_method, 16) . " " . obj_text($bucket, $key)
@@ -524,25 +525,14 @@ sub do_mpu_part {
 sub do_mpu_complete {
     my ($cfd, $bucket, $key, $clen, $headers) = @_;
     my $id = $headers->{"x-stash-upload-id"} // "";
+    # On success the C side already wrote 200 and the XML (and spaces
+    # while concatenating). Errors before that still go through mpu_fail.
     my $rc = Stash::mpu_complete($bucket, $key, $id, $cfd, $clen,
         $headers->{"x-amz-content-sha256"} // "");
     if (!defined $rc || $rc != STASH_OK) {
         mpu_fail($cfd, $rc);
         return;
     }
-    # The ETag is the one HEAD and GET return for the finished object.
-    my (undef, undef, $etag) = Stash::head($bucket, $key);
-    if (!defined $etag || $etag eq "") {
-        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
-        return;
-    }
-    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        . "<CompleteMultipartUploadResult>"
-        . "<Bucket>" . xml_escape($bucket) . "</Bucket><Key>"
-        . xml_escape($key) . "</Key>"
-        . "<ETag>&quot;$etag&quot;</ETag>"
-        . "</CompleteMultipartUploadResult>\n";
-    Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
 }
 
 sub do_mpu_abort {

@@ -61,6 +61,11 @@ my $config = "";
 }
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
+my $io_idle = ($cfg{io_timeout} // "") =~ /\A[1-9][0-9]*\z/ ? $cfg{io_timeout} : 300;
+my $keepalive_idle = ($cfg{keepalive_idle} // "") =~ /\A[1-9][0-9]*\z/
+    ? $cfg{keepalive_idle} : $io_idle;
+my $max_conns = ($cfg{max_conns} // "") =~ /\A[1-9][0-9]*\z/ ? $cfg{max_conns} : 1024;
+
 my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "net");
 
@@ -101,10 +106,9 @@ my $sel = IO::Select->new($server, \*STDIN);
 # until acl answers. Storage then owns the fd. Bytes never sit in a scalar.
 my @pending_auth;
 # Header bytes are read incrementally so one slow client cannot stall
-# accept or other connections. Deadline is 30s from accept, total.
-use constant HDR_TIMEOUT => 30;
+# accept or other connections. Idle timer is seconds since the last byte.
 use constant HDR_MAX => 8192;
-my %pending_hdr;    # fileno => { sock, buf, start }
+my %pending_hdr;    # fileno => { sock, buf, last_io }
 # Connection logging (pass 8D). fileno => {
 #   id     random 64-bit connection id, 16 hex digits (Stash::conn_id)
 #   addr, port  peer
@@ -129,16 +133,26 @@ while (1) {
             # Set per client; do not rely on the listener passing it on.
             setsockopt($client, IPPROTO_TCP, TCP_NODELAY, 1)
                 or print STDERR "net: TCP_NODELAY on client: $!\n";
+            if (scalar(keys %conn_info) >= $max_conns) {
+                my $resp = "HTTP/1.1 503 Service Unavailable\r\n"
+                    . "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                $client->blocking(1);
+                syswrite($client, $resp);
+                close $client;
+                next;
+            }
             # Non-blocking so a short header read returns to select.
             $client->blocking(0);
             my $cid = Stash::conn_id();
+            my $now = Time::HiRes::time();
             $conn_info{fileno($client)} = {
                 sock => $client,
                 id => $cid,
                 addr => $client->peerhost // "",
                 port => $client->peerport // 0,
                 n => 0,
-                t0 => Time::HiRes::time(),
+                t0 => $now,
+                last_io => $now,
                 sel => $sel,
             };
             $conn_by_id{$cid} = fileno($client);
@@ -147,7 +161,7 @@ while (1) {
             $pending_hdr{fileno($client)} = {
                 sock => $client,
                 buf => "",
-                start => time(),
+                last_io => $now,
             };
             $sel->add($client);
         } elsif (fileno($fh) == fileno(STDIN)) {
@@ -194,13 +208,16 @@ sub wants_close {
     return 0;
 }
 
-# 408 and close any client whose headers have not finished in 30s.
+# 408 if no byte has moved for io_idle (headers in progress) or
+# keepalive_idle (waiting for the next request).
 sub expire_header_waits {
     my ($sel) = @_;
-    my $now = time();
+    my $now = Time::HiRes::time();
     for my $fn (keys %pending_hdr) {
         my $st = $pending_hdr{$fn};
-        next if $now - $st->{start} < HDR_TIMEOUT;
+        my $idle = (defined $st->{buf} && length($st->{buf}))
+            ? $io_idle : $keepalive_idle;
+        next if $now - ($st->{last_io} // $now) < $idle;
         send_error($st->{sock}, 408, "Request Timeout");
         finish_client($sel, $st->{sock});
     }
@@ -226,6 +243,11 @@ sub read_more_headers {
         if ($n == 0) {
             finish_client($sel, $sock);
             return;
+        }
+        my $now = Time::HiRes::time();
+        $st->{last_io} = $now;
+        if (my $ci = $conn_info{$fn}) {
+            $ci->{last_io} = $now;
         }
         $st->{buf} .= $byte;
         if (length($st->{buf}) >= 4 && $st->{buf} =~ /\r\n\r\n\z/) {
@@ -603,7 +625,9 @@ sub storage_done {
     }
     # keep-alive: read the next request on this connection
     $sock->blocking(0);
-    $pending_hdr{$fn} = { sock => $sock, buf => "", start => time() };
+    my $now = Time::HiRes::time();
+    $ci->{last_io} = $now;
+    $pending_hdr{$fn} = { sock => $sock, buf => "", last_io => $now };
     $ci->{sel}->add($sock) if $ci->{sel} && !$ci->{sel}->exists($sock);
 }
 

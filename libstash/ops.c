@@ -1194,10 +1194,30 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
     return STASH_OK;
 }
 
+static void
+mpu_heartbeat(int fd, time_t *last)
+{
+    int iv = 10;
+    const char *e = getenv("STASH_TEST_HEARTBEAT_S");
+
+    if (fd < 0 || last == NULL)
+        return;
+    if (e != NULL && e[0] != '\0') {
+        iv = atoi(e);
+        if (iv < 1)
+            iv = 1;
+    }
+    if (time(NULL) - *last < iv)
+        return;
+    (void)stash_write_full(fd, " ", 1);
+    *last = time(NULL);
+}
+
 int stash_multipart_complete(const char *bucket, const char *key,
                              const char *upload_id, int part_count,
                              const int *part_numbers,
-                             const char **part_etags) {
+                             const char **part_etags, int beat_fd) {
+    time_t beat = time(NULL);
     (void)part_etags;
     /* Concatenate parts */
     char obj_path[1024];
@@ -1265,6 +1285,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
             }
             MD5_Update(&pmd5, buf->data, (size_t)n);
             offset += n;
+            mpu_heartbeat(beat_fd, &beat);
         }
         close(in_fd);
         MD5_Final(pdig, &pmd5);
@@ -1362,6 +1383,42 @@ int stash_multipart_abort(const char *bucket, const char *key,
     return STASH_OK;
 }
 
+static int
+mpu_write_result(int fd, const char *bucket, const char *key, const char *etag)
+{
+    char be[512], ke[1024], body[2048];
+    const char *b, *k;
+    size_t o;
+    int n;
+
+    o = 0;
+    for (b = bucket ? bucket : ""; *b && o + 6 < sizeof be; b++) {
+        if (*b == '<') { memcpy(be + o, "&lt;", 4); o += 4; }
+        else if (*b == '>') { memcpy(be + o, "&gt;", 4); o += 4; }
+        else if (*b == '&') { memcpy(be + o, "&amp;", 5); o += 5; }
+        else be[o++] = *b;
+    }
+    be[o] = '\0';
+    o = 0;
+    for (k = key ? key : ""; *k && o + 6 < sizeof ke; k++) {
+        if (*k == '<') { memcpy(ke + o, "&lt;", 4); o += 4; }
+        else if (*k == '>') { memcpy(ke + o, "&gt;", 4); o += 4; }
+        else if (*k == '&') { memcpy(ke + o, "&amp;", 5); o += 5; }
+        else ke[o++] = *k;
+    }
+    ke[o] = '\0';
+    n = snprintf(body, sizeof body,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<CompleteMultipartUploadResult>"
+        "<Bucket>%s</Bucket><Key>%s</Key>"
+        "<ETag>&quot;%s&quot;</ETag>"
+        "</CompleteMultipartUploadResult>\n",
+        be, ke, etag ? etag : "");
+    if (n < 0 || (size_t)n >= sizeof body)
+        return -1;
+    return stash_write_full(fd, body, (size_t)n);
+}
+
 int stash_multipart_complete_fd(const char *bucket, const char *key,
                                 const char *upload_id, int fd, size_t xml_len,
                                 const char *payload_hash)
@@ -1414,8 +1471,101 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
     free(xml);
     if (nparts < 1)
         return STASH_ERR_INVAL;
-    rc = stash_multipart_complete(bucket, key, upload_id, nparts, parts, NULL);
-    if (rc == STASH_OK)
+
+    {
+        char done[1100];
+        int n;
+        struct stat st;
+        n = snprintf(done, sizeof done, "%s/%s/.multipart/done-%s",
+            disk_of(0), bucket, upload_id);
+        if (n > 0 && (size_t)n < sizeof done &&
+            lstat(done, &st) == 0 && S_ISREG(st.st_mode)) {
+            char etag[128];
+            FILE *fp;
+            const char *e = getenv("STASH_COMPLETE_DONE_S");
+            int keep = e && e[0] ? atoi(e) : 86400;
+            if (keep > 0 && (time(NULL) - st.st_mtime) > keep)
+                unlink(done);
+            else if ((fp = fopen(done, "r")) != NULL) {
+                if (fgets(etag, sizeof etag, fp) != NULL) {
+                    size_t el = strlen(etag);
+                    while (el > 0 && (etag[el - 1] == '\n' ||
+                        etag[el - 1] == '\r'))
+                        etag[--el] = '\0';
+                    fclose(fp);
+                    if (stash_http_open(fd, 200, "OK",
+                        "Content-Type: application/xml\r\n") != 0)
+                        return STASH_ERR_IO;
+                    return mpu_write_result(fd, bucket, key, etag);
+                }
+                fclose(fp);
+            }
+        }
+    }
+
+    if (stash_http_open(fd, 200, "OK",
+        "Content-Type: application/xml\r\n") != 0)
+        return STASH_ERR_IO;
+    {
+        const char *pms = getenv("STASH_TEST_COMPLETE_PAUSE_MS");
+        if (pms != NULL && atoi(pms) > 0)
+            usleep((useconds_t)atoi(pms) * 1000);
+    }
+    rc = stash_multipart_complete(bucket, key, upload_id, nparts, parts,
+        NULL, fd);
+    if (rc != STASH_OK) {
+        const char *err =
+            "<Error><Code>InternalError</Code>"
+            "<Message>complete failed</Message></Error>\n";
+        (void)stash_write_full(fd, err, strlen(err));
+        return STASH_OK;
+    }
+    {
+        char etag[128];
+        char done[1100];
+        FILE *fp;
+        int n;
+        struct stash_meta m;
+        char *k = NULL;
+        char obj[1024];
+
+        etag[0] = '\0';
+        if (make_obj_path(obj, sizeof obj, bucket, key) == 0) {
+            char meta[1100];
+            int mn = snprintf(meta, sizeof meta, "%s.meta", obj);
+            int mfd;
+            if (mn > 0 && (size_t)mn < sizeof meta &&
+                (mfd = open(meta, O_RDONLY | O_CLOEXEC)) >= 0) {
+                if (stash_meta_read(mfd, &k, &m) == 0 && m.etag_len >= 16) {
+                    static const char hex[] = "0123456789abcdef";
+                    int i, o = 0;
+                    for (i = 0; i < 16 && o + 2 < (int)sizeof etag; i++) {
+                        etag[o++] = hex[(m.etag[i] >> 4) & 0xf];
+                        etag[o++] = hex[m.etag[i] & 0xf];
+                    }
+                    if (m.etag_len >= 18) {
+                        unsigned cnt = m.etag[16] | ((unsigned)m.etag[17] << 8);
+                        snprintf(etag + o, sizeof etag - (size_t)o,
+                            "-%u", cnt);
+                    } else
+                        etag[o] = '\0';
+                }
+                free(k);
+                close(mfd);
+            }
+        }
+        if (etag[0] == '\0')
+            snprintf(etag, sizeof etag, "complete");
+        if (mpu_write_result(fd, bucket, key, etag) != 0)
+            return STASH_ERR_IO;
+        n = snprintf(done, sizeof done, "%s/%s/.multipart/done-%s",
+            disk_of(0), bucket, upload_id);
+        if (n > 0 && (size_t)n < sizeof done &&
+            (fp = fopen(done, "w")) != NULL) {
+            fprintf(fp, "%s\n", etag);
+            fclose(fp);
+        }
         stash_multipart_abort(bucket, key, upload_id);
-    return rc;
+    }
+    return STASH_OK;
 }

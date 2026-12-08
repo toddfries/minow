@@ -39,7 +39,7 @@ stash_conn_set_close(int close_after)
 	g_close_after = close_after ? 1 : 0;
 }
 
-static int
+int
 stash_conn_is_close(void)
 {
 	return g_close_after;
@@ -99,6 +99,34 @@ stash_http_header(int fd, int status, const char *reason, uint64_t content_lengt
 	    "%s"
 	    "\r\n",
 	    status, reason, (unsigned long long)content_length, conn, extra);
+	if (n < 0 || (size_t)n >= sizeof(hdr))
+		return -1;
+	return stash_write_full(fd, hdr, (size_t)n);
+}
+
+int
+stash_http_open(int fd, int status, const char *reason, const char *extra)
+{
+	char hdr[1024];
+	int n;
+
+	if (fd < 0 || status < 100 || status > 599)
+		return -1;
+	stash_conn_set_close(1);
+	g_resp_status = status;
+	g_resp_bytes = 0;
+	if (reason == NULL || reason[0] == '\0')
+		reason = "OK";
+	if (strchr(reason, '\r') != NULL || strchr(reason, '\n') != NULL)
+		return -1;
+	if (extra == NULL)
+		extra = "";
+	n = snprintf(hdr, sizeof(hdr),
+	    "HTTP/1.1 %d %s\r\n"
+	    "%s"
+	    "Connection: close\r\n"
+	    "\r\n",
+	    status, reason, extra);
 	if (n < 0 || (size_t)n >= sizeof(hdr))
 		return -1;
 	return stash_write_full(fd, hdr, (size_t)n);

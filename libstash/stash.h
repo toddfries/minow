@@ -138,6 +138,10 @@ void stash_buf_release(struct stash_buf *buf);
 /* HTTP response framing. extra is "Name: value\r\n" lines or empty. */
 int stash_http_header(int fd, int status, const char *reason,
                       uint64_t content_length, const char *extra);
+/* Headers without Content-Length; Connection: close. Body follows, then
+ * the caller closes. Used so CompleteMultipartUpload can send 200 and
+ * keep the socket alive with spaces while parts are concatenated. */
+int stash_http_open(int fd, int status, const char *reason, const char *extra);
 int stash_http_simple(int fd, int status, const char *reason,
                       const char *extra, const void *body, size_t body_len);
 int stash_http_list(int fd, const char *bucket, const char *prefix,
@@ -250,7 +254,7 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
 int stash_multipart_complete(const char *bucket, const char *key,
                              const char *upload_id, int part_count,
                              const int *part_numbers,
-                             const char **part_etags);
+                             const char **part_etags, int beat_fd);
 int stash_multipart_abort(const char *bucket, const char *key,
                           const char *upload_id);
 /* payload_hash covers the request XML (xml_len bytes) read from fd. */
@@ -278,6 +282,7 @@ void stash_fini(void);
  * storage calls stash_conn_set_close before it writes the response.
  * Storage serves one request at a time, so one flag is enough. */
 void stash_conn_set_close(int close_after);
+int stash_conn_is_close(void);
 void stash_resp_reset(void);
 void stash_conn_broken_set(void);
 int stash_conn_broken(void);

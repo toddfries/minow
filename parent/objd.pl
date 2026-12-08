@@ -120,6 +120,9 @@ sub read_conf_settings {
         $var =~ s/\s+\z//;
         $val =~ s/\A\s+//;
         $s{user} = $val if $var eq "user";
+        $s{io_timeout} = $val if $var eq "io_timeout";
+        $s{keepalive_idle} = $val if $var eq "keepalive_idle";
+        $s{max_conns} = $val if $var eq "max_conns";
     }
     seek($CONF_FH, 0, 0);
     return %s;
@@ -155,10 +158,18 @@ $STORAGE_WORKERS = 64 if $STORAGE_WORKERS > 64;
 # Requests waiting for a worker; beyond this the parent answers 503.
 my $QUEUE_MAX = int(num_env($ENV{OBJD_QUEUE_MAX}, 256));
 $QUEUE_MAX = 1 if $QUEUE_MAX < 1;
-# Seconds a storage worker waits on a silent client (SO_RCVTIMEO and
-# SO_SNDTIMEO on the client fd).
-my $IO_TIMEOUT = int(num_env($ENV{OBJD_IO_TIMEOUT}, 60));
+# Seconds since the last byte on a connection (headers, body, response).
+# Same clock for keep-alive idle unless OBJD_KEEPALIVE_IDLE is set.
+my $IO_TIMEOUT = int(setting_pick(undef, $ENV{OBJD_IO_TIMEOUT},
+    $CONF{io_timeout}, 300));
 $IO_TIMEOUT = 1 if $IO_TIMEOUT < 1;
+my $KEEPALIVE_IDLE = int(setting_pick(undef, $ENV{OBJD_KEEPALIVE_IDLE},
+    $CONF{keepalive_idle}, $IO_TIMEOUT));
+$KEEPALIVE_IDLE = 1 if $KEEPALIVE_IDLE < 1;
+# Live connections in net; over this, accept and 503.
+my $MAX_CONNS = int(setting_pick(undef, $ENV{OBJD_MAX_CONNS},
+    $CONF{max_conns}, 1024));
+$MAX_CONNS = 1 if $MAX_CONNS < 1;
 
 my @STORAGE = map { "storage$_" } 0 .. $STORAGE_WORKERS - 1;
 my @CHILD_ORDER = ("net", "acl", @STORAGE, "log");
@@ -840,6 +851,8 @@ sub build_config {
         "pool_count=$POOL_COUNT",
         "fsync_data=$FSYNC_DATA",
         "io_timeout=$IO_TIMEOUT",
+        "keepalive_idle=$KEEPALIVE_IDLE",
+        "max_conns=$MAX_CONNS",
         "syslog=" . ($DAEMON ? 1 : 0),
         ""
     );

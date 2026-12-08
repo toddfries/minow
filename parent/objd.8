@@ -89,7 +89,11 @@ bucket waits for every request in that bucket.
 .Pp
 A worker gives up on a client that sends or reads nothing for
 .Ev OBJD_IO_TIMEOUT
-seconds and closes the connection.  If a worker dies during a request,
+seconds (time since the last byte, not since accept) and closes the
+connection.  The same idle clock applies to request headers in the net
+process.  Over
+.Ev OBJD_MAX_CONNS
+live connections, a new client is answered 503.  If a worker dies during a request,
 that connection is closed.  A request that no worker can take (none is
 running, or the queue holds
 .Ev OBJD_QUEUE_MAX
@@ -162,8 +166,19 @@ Requests the parent holds while every storage worker is busy; beyond
 that it answers 503.
 Default: 256
 .It Ev OBJD_IO_TIMEOUT
-Seconds a storage worker waits on a client that sends or reads nothing.
-Default: 60
+Seconds since the last byte moved on a connection (request headers,
+body, or response) before the connection is closed.
+Default: 300
+.It Ev OBJD_KEEPALIVE_IDLE
+Seconds of silence between requests on a kept-alive connection.
+Default: the
+.Ev OBJD_IO_TIMEOUT
+value.
+.It Ev OBJD_MAX_CONNS
+Live client connections
+.Nm
+will hold. A connection over this limit is accepted and answered 503.
+Default: 1024
 .It Ev OBJD_FSYNC_DATA
 0 skips every fsync (file and directory): faster, not crash safe.
 Default: 1

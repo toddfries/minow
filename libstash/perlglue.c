@@ -604,6 +604,21 @@ static XS(xs_http_header)
 	XSRETURN_IV(rc);
 }
 
+static XS(xs_http_open)
+{
+	dXSARGS;
+	const char *extra = "";
+	int rc;
+
+	if (items < 3)
+		croak("Usage: Stash::http_open(fd, status, reason, extra)");
+	if (items >= 4 && SvOK(ST(3)))
+		extra = SvPV_nolen(ST(3));
+	rc = stash_http_open((int)SvIV(ST(0)), (int)SvIV(ST(1)),
+	    SvPV_nolen(ST(2)), extra);
+	XSRETURN_IV(rc);
+}
+
 static XS(xs_http_simple)
 {
 	dXSARGS;
@@ -854,6 +869,15 @@ static XS(xs_conn_set_close)
 	XSRETURN_EMPTY;
 }
 
+static XS(xs_conn_is_close)
+{
+	dXSARGS;
+
+	if (items != 0)
+		croak("Usage: Stash::conn_is_close()");
+	XSRETURN_IV(stash_conn_is_close());
+}
+
 /* (status, bytes) of the last response written; (0, 0) if none. */
 static XS(xs_resp_info)
 {
@@ -900,6 +924,7 @@ XS(boot_Stash)
 	newXS("Stash::get_sendfile", xs_get, __FILE__);
 	newXS("Stash::delete_obj", xs_delete, __FILE__);
 	newXS("Stash::http_header", xs_http_header, __FILE__);
+	newXS("Stash::http_open", xs_http_open, __FILE__);
 	newXS("Stash::http_simple", xs_http_simple, __FILE__);
 	newXS("Stash::http_list", xs_http_list, __FILE__);
 	newXS("Stash::mkbucket", xs_mkbucket, __FILE__);
@@ -912,6 +937,7 @@ XS(boot_Stash)
 	newXS("Stash::set_title", xs_set_title, __FILE__);
 	newXS("Stash::conn_id", xs_conn_id, __FILE__);
 	newXS("Stash::conn_set_close", xs_conn_set_close, __FILE__);
+	newXS("Stash::conn_is_close", xs_conn_is_close, __FILE__);
 	newXS("Stash::resp_info", xs_resp_info, __FILE__);
 	newXS("Stash::resp_reset", xs_resp_reset, __FILE__);
 	newXS("Stash::syslog_open", xs_syslog_open, __FILE__);

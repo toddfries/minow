@@ -52,10 +52,12 @@ variable or a line that is not
 .Em var = val
 is reported on standard error and skipped.
 
-Only
-.Ic credential
+.Ic credential ,
+.Ic user ,
+.Ic io_timeout ,
+.Ic keepalive_idle
 and
-.Ic user
+.Ic max_conns
 are read from the file today.
 It is read by the access control process while it still runs as root,
 before it drops privileges, so the file can be
@@ -87,12 +89,33 @@ If the file is missing or holds no valid
 every request is refused.
 There is no built-in default key.
 A warning is logged if the file is group or world accessible.
+.It Ic io_timeout = Ar seconds
+Idle seconds since the last byte on a connection.
+Overridden by
+.Ev OBJD_IO_TIMEOUT .
+Default: 300
+.It Ic keepalive_idle = Ar seconds
+Idle seconds between keep-alive requests.
+Overridden by
+.Ev OBJD_KEEPALIVE_IDLE .
+Default: the
+.Ic io_timeout
+value.
+.It Ic max_conns = Ar n
+Live client connections; over this, accept and 503.
+Overridden by
+.Ev OBJD_MAX_CONNS .
+Default: 1024
 .El
 .Pp
 The following settings are documented for the planned configuration
 reader.
 Except
 .Ic user ,
+.Ic io_timeout ,
+.Ic keepalive_idle
+and
+.Ic max_conns ,
 they are
 .Em not yet read
 from the file; putting one there only logs an unknown variable.

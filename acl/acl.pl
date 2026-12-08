@@ -162,8 +162,9 @@ sub load_conf {
         }
         $var =~ s/\s+\z//;
         $val =~ s/\A\s+//;
-        # user= is read by the objd parent (service user).
-        next if $var eq "user";
+        # user= and idle limits are read by the objd parent.
+        next if $var eq "user" || $var eq "io_timeout"
+            || $var eq "keepalive_idle" || $var eq "max_conns";
         if ($var ne "credential") {
             print STDERR "acl: $path:$n: unknown variable '$var', ignored\n";
             next;
