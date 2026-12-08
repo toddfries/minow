@@ -45,6 +45,18 @@
 #define BR_LINE_MAX	1024	/* chunk-size line incl. extensions */
 #define BR_TRAILER_MAX	8192	/* whole trailer section */
 
+/* Trailer checksum algorithms. 0 means "not an x-amz-checksum-* header". */
+enum {
+	STASH_CK_CRC64NVME = 1,
+	STASH_CK_CRC32,
+	STASH_CK_CRC32C,
+	STASH_CK_SHA1,
+	STASH_CK_SHA256,
+	STASH_CK_SHA512,
+	STASH_CK_MD5,
+	STASH_CK_UNSUPPORTED
+};
+
 struct stash_digest {
 	SHA_CTX sha1;
 	SHA256_CTX sha256;
