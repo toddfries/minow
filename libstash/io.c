@@ -26,6 +26,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 /* Global buffer pool (set by stash_init) */
 static struct stash_bufpool *g_bufpool = NULL;
@@ -123,6 +125,28 @@ void stash_buf_release(struct stash_buf *buf) {
 
 /* OpenBSD has no sendfile(2). pread the object, write the socket in order.
  * pwrite(out_fd, ..., file_offset) is wrong: a socket is not a file. */
+/* Set both socket buffers. On OpenBSD, setting SO_SNDBUF disables send
+ * buffer autoscale, so the value must be the top of the range (sb_max,
+ * 2 MiB), not a modest size that would freeze a long flow. */
+int stash_sock_buffers(int fd, int bytes) {
+    if (fd < 0 || bytes < 65536)
+        return -1;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof bytes) != 0)
+        return -1;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes) != 0)
+        return -1;
+    return 0;
+}
+
+int stash_tcp_nodelay(int fd, int on) {
+    int v = on ? 1 : 0;
+    if (fd < 0)
+        return -1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) != 0)
+        return -1;
+    return 0;
+}
+
 int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count) {
     struct stash_buf *buf;
     off_t pos = offset;
@@ -130,6 +154,9 @@ int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count) {
     int ret = 0;
 
     if (count == 0) return 0;
+    /* Body is large writes. Nagle may coalesce; headers were sent with
+     * TCP_NODELAY still on. net turns it back on if the connection is kept. */
+    stash_tcp_nodelay(out_fd, 0);
     buf = stash_bufpool_get(g_bufpool);
     if (!buf) return -1;
 

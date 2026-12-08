@@ -106,6 +106,18 @@ Live client connections; over this, accept and 503.
 Overridden by
 .Ev OBJD_MAX_CONNS .
 Default: 1024
+.It Ic sock_buf = Ar bytes
+.Dv SO_SNDBUF
+and
+.Dv SO_RCVBUF
+on the listening socket (accepted sockets inherit them).
+On OpenBSD this disables send-buffer
+autoscale, so use 2097152
+.Pq Dv sb_max ,
+not a smaller size.
+Overridden by
+.Ev OBJD_SOCKBUF .
+Default: 2097152
 .El
 .Pp
 The following settings are documented for the planned configuration
@@ -113,9 +125,10 @@ reader.
 Except
 .Ic user ,
 .Ic io_timeout ,
-.Ic keepalive_idle
-and
+.Ic keepalive_idle ,
 .Ic max_conns ,
+and
+.Ic sock_buf ,
 they are
 .Em not yet read
 from the file; putting one there only logs an unknown variable.

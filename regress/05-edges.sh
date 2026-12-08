@@ -28,7 +28,21 @@ OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_e
     OBJD_LISTEN=$HOST perl parent/objd.pl >/tmp/minow_edges.log 2>&1 &
 PID=$!
 regress_track_pid $PID
-sleep 0.4
+i=0
+while [ "$i" -lt 50 ]; do
+    grep -q "net: listening" /tmp/minow_edges.log 2>/dev/null && break
+    kill -0 "$PID" 2>/dev/null || {
+        echo "FAIL: objd exited" >&2
+        tail -30 /tmp/minow_edges.log >&2
+        exit 1
+    }
+    i=$((i + 1)); sleep 0.1
+done
+grep -q "net: listening" /tmp/minow_edges.log || {
+    echo "FAIL: objd did not listen" >&2
+    tail -30 /tmp/minow_edges.log >&2
+    exit 1
+}
 cleanup() { regress_cleanup; kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true; }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT

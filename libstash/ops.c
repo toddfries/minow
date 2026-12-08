@@ -800,6 +800,8 @@ int stash_put_body(const char *bucket, const char *key, int fd,
         rc = STASH_ERR_NOMEM;
         goto out;
     }
+    /* Bulk body. Nagle on for the read; the small status line comes after. */
+    stash_tcp_nodelay(fd, 0);
     while ((got = stash_body_read(body, buf->data, buf->cap)) > 0) {
         if (stash_pwrite_full(out_fd, buf->data, (size_t)got, (off_t)total) != 0) {
             rc = STASH_ERR_IO;
@@ -814,6 +816,7 @@ int stash_put_body(const char *bucket, const char *key, int fd,
     }
     stash_buf_release(buf);
     buf = NULL;
+    stash_tcp_nodelay(fd, 1);
     if (got < 0) {
         rc = body->err != STASH_OK ? body->err : STASH_ERR_IO;
         goto out;
@@ -892,6 +895,7 @@ int stash_put_body(const char *bucket, const char *key, int fd,
     return STASH_OK;
 
 out:
+    stash_tcp_nodelay(fd, 1);
     if (buf != NULL)
         stash_buf_release(buf);
     if (out_fd >= 0)
@@ -1117,8 +1121,10 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
         }
         SHA256_Init(&sha);
         MD5_Init(&pmd5);
+        stash_tcp_nodelay(fd, 0);
         while ((n = stash_body_read(body, buf->data, buf->cap)) > 0) {
             if (stash_pwrite_full(out_fd, buf->data, (size_t)n, off) != 0) {
+                stash_tcp_nodelay(fd, 1);
                 stash_buf_release(buf);
                 close(out_fd);
                 unlink(tmp_path);
@@ -1132,6 +1138,7 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
             off += n;
             got += (uint64_t)n;
         }
+        stash_tcp_nodelay(fd, 1);
         rc = n < 0 ? (body->err != STASH_OK ? body->err : STASH_ERR_IO)
             : stash_body_finish(body);
         if (rc != STASH_OK) {

@@ -123,6 +123,7 @@ sub read_conf_settings {
         $s{io_timeout} = $val if $var eq "io_timeout";
         $s{keepalive_idle} = $val if $var eq "keepalive_idle";
         $s{max_conns} = $val if $var eq "max_conns";
+        $s{sock_buf} = $val if $var eq "sock_buf";
     }
     seek($CONF_FH, 0, 0);
     return %s;
@@ -132,7 +133,9 @@ my $CLI_USER;    # TODO(cli): -u, awaiting Todd's OK
 my $USER = setting_pick($CLI_USER, $ENV{OBJD_USER}, $CONF{user}, "_stash");
 my $DATA_DIR = join(":", map { abs_path_of($_) }
     grep { $_ ne "" } split(/:/, $ENV{OBJD_DATA_DIR} // "/var/minow"));
-my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;
+# 256 KiB copy chunks. The pool pre-allocates 16 and grows on demand,
+# so this is not 128 full buffers at startup.
+my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 262144;
 my $POOL_COUNT = $ENV{OBJD_POOL_COUNT} // 128;
 my $FSYNC_DATA = $ENV{OBJD_FSYNC_DATA} // 1;
 
@@ -170,6 +173,12 @@ $KEEPALIVE_IDLE = 1 if $KEEPALIVE_IDLE < 1;
 my $MAX_CONNS = int(setting_pick(undef, $ENV{OBJD_MAX_CONNS},
     $CONF{max_conns}, 1024));
 $MAX_CONNS = 1 if $MAX_CONNS < 1;
+# Socket buffers at sb_max (2 MiB). A smaller SO_SNDBUF disables OpenBSD
+# send-buffer autoscale and can pin a long flow at a few hundred KB/s.
+my $SOCK_BUF = int(setting_pick(undef, $ENV{OBJD_SOCKBUF},
+    $CONF{sock_buf}, 2 * 1024 * 1024));
+$SOCK_BUF = 65536 if $SOCK_BUF < 65536;
+$SOCK_BUF = 2 * 1024 * 1024 if $SOCK_BUF > 2 * 1024 * 1024;
 
 my @STORAGE = map { "storage$_" } 0 .. $STORAGE_WORKERS - 1;
 my @CHILD_ORDER = ("net", "acl", @STORAGE, "log");
@@ -266,14 +275,17 @@ sub launch_child {
         close $parent_sock;
         # acl gets the already-open credentials file as fd 3: a restarted
         # acl runs after the parent dropped root and could not open it.
+        # $keep_conf must live until exec. A lexical handle that goes out
+        # of scope closes fd 3, and the new acl then has no credentials.
+        my $keep_conf;
         my $first_close = 3;
         if ($name eq "acl" && $CONF_FH) {
             my $cfd = fileno($CONF_FH);
             if ($cfd != 3) {
                 POSIX::dup2($cfd, 3) or POSIX::_exit(127);
             }
-            open(my $keep, "<&=", 3) or POSIX::_exit(127);
-            fcntl($keep, F_SETFD, 0) or POSIX::_exit(127);
+            open($keep_conf, "<&=", 3) or POSIX::_exit(127);
+            fcntl($keep_conf, F_SETFD, 0) or POSIX::_exit(127);
             $ENV{OBJD_CONF_FD} = 3;
             $first_close = 4;
         } else {
@@ -853,6 +865,7 @@ sub build_config {
         "io_timeout=$IO_TIMEOUT",
         "keepalive_idle=$KEEPALIVE_IDLE",
         "max_conns=$MAX_CONNS",
+        "sock_buf=$SOCK_BUF",
         "syslog=" . ($DAEMON ? 1 : 0),
         ""
     );

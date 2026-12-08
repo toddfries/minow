@@ -142,8 +142,25 @@ Default: _stash
 Root directory for bucket data.
 Default: /var/minow
 .It Ev OBJD_BUF_SIZE
-Buffer pool buffer size in bytes.
-Default: 65536
+Buffer pool buffer size in bytes.  The pool pre-allocates 16 buffers
+and grows on demand up to
+.Ev OBJD_POOL_COUNT .
+Default: 262144
+.It Ev OBJD_SOCKBUF
+.Dv SO_SNDBUF
+and
+.Dv SO_RCVBUF
+on the listening socket, inherited by each accepted socket, in bytes.
+Set them on the listener: setting them after
+.Xr accept 2
+can discard a request already queued there.
+On OpenBSD, setting
+.Dv SO_SNDBUF
+disables send-buffer autoscale, so this must be
+.Dv sb_max
+(2 MiB) rather than a modest size.  A smaller value can pin a long
+transfer at a few hundred KB/s.
+Default: 2097152
 .It Ev OBJD_POOL_COUNT
 Buffer pool count.
 Default: 128
@@ -160,7 +177,17 @@ delay.
 Default: 30
 .It Ev OBJD_STORAGE_WORKERS
 Number of storage worker processes, 1 to 64.
-Default: 4
+Each worker holds one request until the client finishes, so 1 worker
+makes every other request wait behind a long download.
+Default: 4.  Do not raise this to stand in for a shuttle pool; eight
+slow downloads would still occupy eight workers.
+.Pp
+A client may GET one object in several ranges at once.  Those locks are
+shared, so they run together.
+.Xr rclone 1
+.Fl \-multi-thread-streams Ar 4
+is the no-server-change trial when a single stream is far below the
+path and a bulk TCP send to that client is not.
 .It Ev OBJD_QUEUE_MAX
 Requests the parent holds while every storage worker is busy; beyond
 that it answers 503.

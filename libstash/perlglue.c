@@ -293,6 +293,28 @@ static XS(xs_sock_timeouts)
 	XSRETURN_IV(0);
 }
 
+static XS(xs_sock_buffers)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 2)
+		croak("Usage: Stash::sock_buffers(fd, bytes)");
+	rc = stash_sock_buffers((int)SvIV(ST(0)), (int)SvIV(ST(1)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_tcp_nodelay)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 2)
+		croak("Usage: Stash::tcp_nodelay(fd, on)");
+	rc = stash_tcp_nodelay((int)SvIV(ST(0)), (int)SvIV(ST(1)));
+	XSRETURN_IV(rc);
+}
+
 /* $ib->read: 1 data read, 0 EOF, -1 error. */
 static XS(xs_imsg_read)
 {
@@ -914,6 +936,8 @@ XS(boot_Stash)
 	newXS("Stash::Imsg::write", xs_imsg_write, __FILE__);
 	newXS("Stash::Imsg::queuelen", xs_imsg_queuelen, __FILE__);
 	newXS("Stash::sock_timeouts", xs_sock_timeouts, __FILE__);
+	newXS("Stash::sock_buffers", xs_sock_buffers, __FILE__);
+	newXS("Stash::tcp_nodelay", xs_tcp_nodelay, __FILE__);
 	newXS("Stash::Imsg::get", xs_imsg_get, __FILE__);
 	newXS("Stash::Imsg::fd", xs_imsg_fd, __FILE__);
 	newXS("Stash::Imsg::DESTROY", xs_imsg_destroy, __FILE__);

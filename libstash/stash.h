@@ -126,6 +126,8 @@ int stash_pwrite_full(int fd, const void *buf, size_t count, off_t offset);
 int stash_pread_full(int fd, void *buf, size_t count, off_t offset);
 /* pread in_fd at offset; write out_fd sequentially (a socket, not pwrite). */
 int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count);
+int stash_sock_buffers(int fd, int bytes);
+int stash_tcp_nodelay(int fd, int on);
 int stash_write_full(int fd, const void *buf, size_t count);
 struct stash_buf *stash_buf_acquire(void);
 void stash_buf_release(struct stash_buf *buf);

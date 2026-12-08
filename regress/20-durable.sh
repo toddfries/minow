@@ -18,7 +18,9 @@
 #
 # libstash writes one line per step to $STASH_FS_TRACE (regress hook):
 #   <pid> fsync <path> | rename <from> <to> | dirsync <dir> | reply <status>
-# The checker requires, within each request (between two reply lines):
+# The checker requires, within one worker's request (that pid's lines,
+# up to its reply). Another worker's reply must not forget an fsync
+# this worker already did:
 #   - every rename source was fsynced before the rename;
 #   - every rename is followed by a dirsync of the target's directory
 #     before the reply;
@@ -75,30 +77,30 @@ use warnings;
 # check.pl TRACE D0 D1 MIN_REPLIES
 my ($trace, $d0, $d1, $min) = @ARGV;
 open my $fh, "<", $trace or die "open $trace: $!\n";
-my (%synced, @pending, %disk_hit, $bad, $replies, $puts);
+my (%synced, %pending, %renames, $bad, $replies, $puts);
 $bad = 0; $replies = 0; $puts = 0;
 sub dirof { my $p = shift; $p =~ s{/[^/]*\z}{}; $p }
-my @renames;
 while (my $l = <$fh>) {
     chomp $l;
-    my (undef, $ev, @a) = split / /, $l;
+    my ($pid, $ev, @a) = split / /, $l;
+    next if !defined $pid || $pid eq "";
     if ($ev eq "fsync") {
-        $synced{$a[0]} = 1;
+        $synced{$pid}{$a[0]} = 1;
     } elsif ($ev eq "rename") {
-        if (!$synced{$a[0]}) {
+        if (!$synced{$pid}{$a[0]}) {
             print "rename before fsync: $a[0]\n"; $bad++;
         }
-        push @pending, $a[1];
-        push @renames, $a[1];
+        push @{$pending{$pid}}, $a[1];
+        push @{$renames{$pid}}, $a[1];
     } elsif ($ev eq "dirsync") {
-        @pending = grep { dirof($_) ne $a[0] } @pending;
+        @{$pending{$pid}} = grep { dirof($_) ne $a[0] } @{$pending{$pid} || []};
     } elsif ($ev eq "reply") {
         $replies++;
-        for my $p (@pending) {
+        for my $p (@{$pending{$pid} || []}) {
             print "reply $a[0] before dirsync of " . dirof($p) . "\n"; $bad++;
         }
         # a PUT of an object (not .meta, not a part) must hit both disks
-        my @objs = grep { !/\.meta\z/ && !m{/\.multipart/} } @renames;
+        my @objs = grep { !/\.meta\z/ && !m{/\.multipart/} } @{$renames{$pid} || []};
         if (@objs) {
             $puts++;
             my $h0 = grep { index($_, "$d0/") == 0 } @objs;
@@ -107,7 +109,9 @@ while (my $l = <$fh>) {
                 print "object not renamed on both disks: @objs\n"; $bad++;
             }
         }
-        @pending = (); @renames = (); %synced = ();
+        $pending{$pid} = [];
+        $renames{$pid} = [];
+        $synced{$pid} = {};
     }
 }
 if ($replies < $min) { print "only $replies replies traced\n"; $bad++; }

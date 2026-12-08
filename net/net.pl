@@ -65,6 +65,8 @@ my $io_idle = ($cfg{io_timeout} // "") =~ /\A[1-9][0-9]*\z/ ? $cfg{io_timeout} :
 my $keepalive_idle = ($cfg{keepalive_idle} // "") =~ /\A[1-9][0-9]*\z/
     ? $cfg{keepalive_idle} : $io_idle;
 my $max_conns = ($cfg{max_conns} // "") =~ /\A[1-9][0-9]*\z/ ? $cfg{max_conns} : 1024;
+my $sock_buf = ($cfg{sock_buf} // "") =~ /\A[1-9][0-9]*\z/
+    ? $cfg{sock_buf} : (2 * 1024 * 1024);
 
 my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "net");
@@ -89,6 +91,12 @@ my $server = IO::Socket::IP->new(
 # there became SO_DEBUG on OpenBSD. It needs the IPPROTO_TCP level.
 setsockopt($server, IPPROTO_TCP, TCP_NODELAY, 1)
     or print STDERR "net: TCP_NODELAY on listener: $!\n";
+# Accepted sockets inherit these sizes. Setting them after accept can
+# discard a request that is already queued, and the client then waits
+# out a retransmit (about a second on loopback).
+if (Stash::sock_buffers(fileno($server), $sock_buf) != 0) {
+    print STDERR "net: sock_buffers on listener: $!\n";
+}
 print STDERR "net: listening on $listen_addr\n";
 Stash::pledge("stdio inet unix sendfd recvfd") == 0
     or die "net: pledge: $!";
@@ -130,7 +138,8 @@ while (1) {
         if (fileno($fh) == fileno($server)) {
             my $client = $server->accept();
             next unless $client;
-            # Set per client; do not rely on the listener passing it on.
+            # TCP_NODELAY is not reliably inherited. Buffers are: they were
+            # set on the listener so a request already queued is kept.
             setsockopt($client, IPPROTO_TCP, TCP_NODELAY, 1)
                 or print STDERR "net: TCP_NODELAY on client: $!\n";
             if (scalar(keys %conn_info) >= $max_conns) {
@@ -625,6 +634,8 @@ sub storage_done {
     }
     # keep-alive: read the next request on this connection
     $sock->blocking(0);
+    # Next request is small headers. Body transfers turn Nagle back on.
+    Stash::tcp_nodelay(fileno($sock), 1);
     my $now = Time::HiRes::time();
     $ci->{last_io} = $now;
     $pending_hdr{$fn} = { sock => $sock, buf => "", last_io => $now };
