@@ -93,12 +93,12 @@ list=$(curl -sf --max-time 5 \
 echo "$list" | grep -q 'dir/'
 echo "$list" | grep -q hello.txt
 
-SIGN_QUERY='max-keys=1' sign GET /edge/ "$HOST"
+SIGN_QUERY="list-type=2&max-keys=1" sign GET /edge/ "$HOST"
 page=$(curl -sf --max-time 5 \
     -H "Authorization: $authorization" \
     -H "x-amz-date: $amzdate" \
     -H "x-amz-content-sha256: $payloadhash" \
-    "http://$HOST/edge/?max-keys=1")
+    "http://$HOST/edge/?list-type=2&max-keys=1")
 echo "$page" | grep -q '<IsTruncated>true</IsTruncated>'
 echo "$page" | grep -q NextContinuationToken
 
@@ -108,7 +108,7 @@ dd if=/dev/zero of=/tmp/minow_mp/two.bin bs=1048576 count=10 2>/dev/null
 cat > /tmp/rclone-edges.conf << EOF
 [minow]
 type = s3
-provider = Other
+provider = Minio
 env_auth = false
 access_key_id = minow
 secret_access_key = change-me

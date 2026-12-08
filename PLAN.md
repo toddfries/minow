@@ -207,7 +207,7 @@ Minimum remote:
 ```
 [stash]
 type = s3
-provider = Other
+provider = Minio
 env_auth = false
 access_key_id = stashadmin
 secret_access_key = stashadmin-change-me

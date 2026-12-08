@@ -42,7 +42,7 @@ sleep 2
 cat > /tmp/rclone.conf << 'EOF'
 [minow]
 type = s3
-provider = Other
+provider = Minio
 env_auth = false
 access_key_id = minow
 secret_access_key = change-me

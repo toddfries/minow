@@ -126,7 +126,7 @@ make regress          # three times is a store
 ```
 [minow]
 type = s3
-provider = Other
+provider = Minio
 access_key_id = minow
 secret_access_key = change-me
 endpoint = http://127.0.0.1:9000
