@@ -23,6 +23,7 @@
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 CTL="$ROOT/minowctl-dir/minowctl.pl"
+. "$ROOT/regress/common.sh"
 WORK=$(mktemp -d /tmp/minow-minowctl-XXXXXX)
 trap 'chmod -R u+rwx "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 
@@ -86,7 +87,7 @@ no_secret_in "$C" "$WORK/e"
 # 4. list shows access keys only.
 perl "$CTL" list --conf "$C" >"$WORK/o" 2>"$WORK/e" || fail "list"
 [ "$(sed -n 1p "$WORK/o")" = OLDKEY ] || fail "list order"
-[ "$(wc -l < "$WORK/o")" = 2 ] || fail "list count"
+regress_expect_lines "$WORK/o" 2 "list count"
 no_secret_in "$C" "$WORK/o" "$WORK/e"
 
 # 5. Symlinked conf is refused by --add and list; the target is unchanged.
@@ -103,7 +104,7 @@ cmp -s "$C" "$WORK/before" || fail "symlink target changed"
 
 # 6. OBJD_CONF is honoured, and /etc is never the target here.
 OBJD_CONF="$C" perl "$CTL" list >"$WORK/o" 2>"$WORK/e" || fail "OBJD_CONF list"
-[ "$(wc -l < "$WORK/o")" = 2 ] || fail "OBJD_CONF not used"
+regress_expect_lines "$WORK/o" 2 "OBJD_CONF list count"
 
 # 7. Concurrent --add runs do not lose each other's credential.
 P="$WORK/parallel.conf"
@@ -114,7 +115,8 @@ while [ "$i" -lt 6 ]; do
 done
 wait
 [ "$(grep -c '^credential=' "$P")" = 6 ] || fail "parallel --add lost a line"
-[ "$(sed 's/:.*//' "$P" | sort | uniq -d | wc -l)" = 0 ] || fail "duplicate key"
+sed 's/:.*//' "$P" | sort | uniq -d > "$WORK/dup"
+regress_expect_lines "$WORK/dup" 0 "duplicate key"
 [ "$(mode_of "$P")" = 600 ] || fail "parallel mode $(mode_of "$P")"
 
 # 8. No temp files left behind.
@@ -129,5 +131,21 @@ fi
 if perl "$CTL" bogus --conf "$C" >/dev/null 2>&1; then
     fail "unknown command accepted"
 fi
+
+# 10. Line counting is portable: regress_count_lines ignores the leading
+# blanks OpenBSD wc prints, and numeric tests (-ge/-lt) tolerate them.
+printf 'a\nb\n' > "$WORK/two"
+regress_expect_lines "$WORK/two" 2 "count helper on two lines"
+: > "$WORK/none"
+regress_expect_lines "$WORK/none" 0 "count helper on empty file"
+_padded="      2"
+[ "$_padded" -ge 2 ] || fail "numeric test does not tolerate padded wc output"
+if [ "$_padded" = 2 ]; then
+    fail "padded string unexpectedly equal to 2"
+fi
+if (regress_expect_lines "$WORK/two" 3 "negative check") 2>"$WORK/neg"; then
+    fail "regress_expect_lines passed a wrong count"
+fi
+grep -q "expected 3 lines, got 2" "$WORK/neg" || fail "no expected/actual in failure"
 
 echo "11-minowctl: passed"

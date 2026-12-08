@@ -5,6 +5,8 @@
 #   regress_need curl rclone      # SKIP: <tool> not installed, exit 0
 #   regress_conf                  # OBJD_CONF = 0600 temp copy of minow.conf
 #   regress_track_pid PID         # killed on EXIT, INT, TERM, HUP
+#   n=$(regress_count_lines FILE) # line count, no padding
+#   regress_expect_lines FILE N LABEL   # fail with expected/actual
 #
 # regress_conf and regress_track_pid install the cleanup trap. Scripts that
 # set their own trap should call regress_cleanup from it.
@@ -77,4 +79,19 @@ regress_install_trap() {
     trap 'regress_cleanup; exit 130' INT
     trap 'regress_cleanup; exit 143' TERM
     trap 'regress_cleanup; exit 129' HUP
+}
+
+# OpenBSD wc pads its counts to a 7-wide field with leading blanks
+# ("      2"), GNU wc does not ("2"), so [ "$(wc -l < f)" = 2 ] fails on
+# OpenBSD. Count in Perl instead.
+regress_count_lines() {
+    perl -lne 'END { print $. + 0 }' "$1"
+}
+
+regress_expect_lines() {
+    _n=$(regress_count_lines "$1")
+    if [ "$_n" != "$2" ]; then
+        echo "FAIL: $3: expected $2 lines, got $_n" >&2
+        exit 1
+    fi
 }
