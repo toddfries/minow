@@ -35,7 +35,7 @@ use ObjdPriv;
 use Socket qw(AF_UNIX SOCK_STREAM);
 use IO::Handle;
 use Fcntl qw(F_SETFD);
-use POSIX qw(setsid setuid setgid getpwnam);
+use POSIX qw(setsid setuid setgid getpwnam sigprocmask SIG_BLOCK SIG_SETMASK SIGCHLD);
 
 $| = 1;
 $SIG{PIPE} = "IGNORE";
@@ -162,16 +162,39 @@ sub reap_children {
     }
 }
 
+# Pids of children still in the table. Only defined, positive integers:
+# a reaped child is deleted from %children, and a name whose socket closed
+# is deleted too, so never signal anything that is not a live numeric pid.
+sub child_pids {
+    my @pids;
+    for my $name (sort keys %children) {
+        next unless exists $children{$name};
+        my $pid = $children{$name}{pid};
+        push @pids, $pid if defined $pid && $pid =~ /\A[1-9][0-9]*\z/;
+    }
+    return @pids;
+}
+
 sub shutdown_all {
     print "Shutting down...\n";
-    for my $name (keys %children) {
-        imsg_send($children{$name}{sock}, 5, "", -1);
-        kill TERM => $children{$name}{pid};
+    # Block SIGCHLD while the table is read and children are signalled, so
+    # the reaper cannot delete an entry between exists and the lookup (that
+    # lookup would autovivify an empty entry and kill(undef) warns
+    # "Can't kill a non-numeric process ID").
+    my $block = POSIX::SigSet->new(SIGCHLD);
+    my $old = POSIX::SigSet->new;
+    sigprocmask(SIG_BLOCK, $block, $old);
+    for my $name (sort keys %children) {
+        next unless exists $children{$name};
+        my $sock = $children{$name}{sock};
+        imsg_send($sock, 5, "", -1) if defined $sock;
     }
+    kill TERM => $_ for child_pids();
+    sigprocmask(SIG_SETMASK, $old, undef);
     sleep 1;
-    for my $name (keys %children) {
-        kill KILL => $children{$name}{pid};
-    }
+    sigprocmask(SIG_BLOCK, $block, $old);
+    kill KILL => $_ for child_pids();
+    sigprocmask(SIG_SETMASK, $old, undef);
 }
 
 sub build_config {
