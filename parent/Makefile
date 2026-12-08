@@ -5,6 +5,7 @@
 
 PROG=objd
 MAN=objd.8
+BINDIR=	/usr/local/sbin
 
 # objd.pl is a Perl script - no compilation needed
 all: objd

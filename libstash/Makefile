@@ -24,3 +24,14 @@ stashglue.so: ${.CURDIR}/perlglue.c ${SOBJS}
 	    -lcrypto -lutil -lpthread `cat ${.OBJDIR}/.ldopts`
 
 all: stashglue.so
+
+# stashglue.so is a Perl XS module that running objd processes have mapped.
+# Install it as stashglue.so.new and rename it into place, so a running
+# process keeps the old inode and never sees a half-written file.
+GLUEDIR?=	/usr/local/lib/minow
+
+afterinstall:
+	${INSTALL} -d -o root -g wheel -m 755 ${DESTDIR}${GLUEDIR}
+	${INSTALL} ${INSTALL_COPY} -o ${BINOWN} -g ${BINGRP} -m ${BINMODE} \
+	    ${.OBJDIR}/stashglue.so ${DESTDIR}${GLUEDIR}/stashglue.so.new
+	mv -f ${DESTDIR}${GLUEDIR}/stashglue.so.new ${DESTDIR}${GLUEDIR}/stashglue.so

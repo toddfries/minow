@@ -35,8 +35,11 @@ ${.OBJDIR}/StashSig.so: ${.OBJDIR}/StashSig.c ${.CURDIR}/../libstash/sigv4.c \
 install: all
 	${INSTALL} ${INSTALL_COPY} -o ${BINOWN} -g ${BINGRP} -m ${BINMODE} \
 		${.OBJDIR}/acl ${DESTDIR}${LIBEXECDIR}/objd/acl
+	# StashSig.so: write .new, then rename (a running acl keeps the old inode).
 	${INSTALL} ${INSTALL_COPY} -o ${BINOWN} -g ${BINGRP} -m ${BINMODE} \
-		${.OBJDIR}/StashSig.so ${DESTDIR}${LIBEXECDIR}/objd/StashSig.so
+		${.OBJDIR}/StashSig.so ${DESTDIR}${LIBEXECDIR}/objd/StashSig.so.new
+	mv -f ${DESTDIR}${LIBEXECDIR}/objd/StashSig.so.new \
+		${DESTDIR}${LIBEXECDIR}/objd/StashSig.so
 
 SRCS=
 
