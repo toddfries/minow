@@ -59,6 +59,10 @@ static struct stash_config g_cfg = {0};
  * "fsync <path>", "rename <from> <to>", "dirsync <dir>", and reply.c
  * adds "reply <status>", so a test can prove the order. */
 int stash_fs_trace_fd = -1;
+/* STASH_TEST_RENAME_DELAY_MS (regress only): sleep between the data and
+ * the .meta rename of a PUT, so a test can show that the parent keeps
+ * readers and writers of one key apart. */
+static unsigned g_test_rename_delay_ms;
 
 void
 stash_fs_trace(const char *ev, const char *a, const char *b)
@@ -494,6 +498,12 @@ int stash_init(const struct stash_config *cfg) {
     g_data_dir_own = owned;
     g_cfg = *cfg;
     g_cfg.data_dir = g_data_dir_own;
+    {
+        const char *d = getenv("STASH_TEST_RENAME_DELAY_MS");
+        g_test_rename_delay_ms = 0;
+        if (d != NULL && d[0] >= '1' && d[0] <= '9')
+            g_test_rename_delay_ms = (unsigned)strtoul(d, NULL, 10) % 10000;
+    }
     if (stash_fs_trace_fd < 0) {
         const char *tr = getenv("STASH_FS_TRACE");
         if (tr != NULL && tr[0] == '/')
@@ -860,6 +870,8 @@ int stash_put_body(const char *bucket, const char *key, int fd,
     if (fs_rename(tmp_path, obj_path) != 0)
         goto out;
     tmp_path[0] = '\0';
+    if (g_test_rename_delay_ms > 0)
+        usleep(g_test_rename_delay_ms * 1000);
     if (fs_rename(meta_tmp, meta_path) != 0) {
         unlink(obj_path);
         goto out;
@@ -1003,19 +1015,25 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
         return STASH_ERR_NOMEM;
     /* pid+time alone repeats for two uploads started in the same second
      * (rclone runs several at once); they then shared one directory. */
-    snprintf(*upload_id, 64, "upload-%d-%lld-%u", getpid(),
-        (long long)time(NULL), mpu_seq++);
-    
     /* Create multipart directory */
     n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart", disk_of(0), bucket);
     if (n < 0 || (size_t)n >= sizeof(mp_dir))
         goto bad;
     mkdir(mp_dir, 0755);
-    n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s", disk_of(0), bucket, *upload_id);
-    if (n < 0 || (size_t)n >= sizeof(mp_dir))
-        goto bad;
-    if (mkdir(mp_dir, 0755) < 0 && errno != EEXIST)
-        goto bad;
+    /* Several storage workers create uploads at once, and a restarted
+     * worker can get an old pid back: the directory must be new. */
+    for (int tries = 0; ; tries++) {
+        snprintf(*upload_id, 64, "upload-%d-%lld-%u", getpid(),
+            (long long)time(NULL), mpu_seq++);
+        n = snprintf(mp_dir, sizeof(mp_dir), "%s/%s/.multipart/%s",
+            disk_of(0), bucket, *upload_id);
+        if (n < 0 || (size_t)n >= sizeof(mp_dir))
+            goto bad;
+        if (mkdir(mp_dir, 0755) == 0)
+            break;
+        if (errno != EEXIST || tries >= 64)
+            goto bad;
+    }
     
     return STASH_OK;
 bad:
@@ -1366,6 +1384,7 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
         if (n < 0) {
             if (errno == EINTR)
                 continue;
+            stash_conn_broken_set();
             free(xml);
             return STASH_ERR_IO;
         }

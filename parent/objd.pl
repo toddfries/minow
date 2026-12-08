@@ -51,9 +51,9 @@ BEGIN {
 }
 use Stash;
 use ObjdPriv;
-use Socket qw(AF_UNIX SOCK_STREAM);
+use Socket qw(AF_UNIX SOCK_STREAM MSG_DONTWAIT);
 use IO::Handle;
-use Fcntl qw(F_SETFD);
+use Fcntl qw(F_SETFD F_GETFL F_SETFL O_NONBLOCK);
 use Cwd ();
 use FindBin qw($Bin);
 use Time::HiRes ();
@@ -96,7 +96,29 @@ my $RESTART_MAX = num_env($ENV{OBJD_RESTART_MAX}, 30);
 my $RESTART_STABLE = num_env($ENV{OBJD_RESTART_STABLE}, 30);
 my $STARTUP_TIMEOUT = num_env($ENV{OBJD_STARTUP_TIMEOUT}, 20);
 
-my @CHILD_ORDER = qw(net acl storage log);
+# Storage workers: each serves one request at a time; the parent hands a
+# request to an idle worker and queues it while all are busy, so a long
+# GET or a slow upload no longer holds up everything else.
+my $STORAGE_WORKERS = int(num_env($ENV{OBJD_STORAGE_WORKERS}, 4));
+$STORAGE_WORKERS = 1 if $STORAGE_WORKERS < 1;
+$STORAGE_WORKERS = 64 if $STORAGE_WORKERS > 64;
+# Requests waiting for a worker; beyond this the parent answers 503.
+my $QUEUE_MAX = int(num_env($ENV{OBJD_QUEUE_MAX}, 256));
+$QUEUE_MAX = 1 if $QUEUE_MAX < 1;
+# Seconds a storage worker waits on a silent client (SO_RCVTIMEO and
+# SO_SNDTIMEO on the client fd).
+my $IO_TIMEOUT = int(num_env($ENV{OBJD_IO_TIMEOUT}, 60));
+$IO_TIMEOUT = 1 if $IO_TIMEOUT < 1;
+
+my @STORAGE = map { "storage$_" } 0 .. $STORAGE_WORKERS - 1;
+my @CHILD_ORDER = ("net", "acl", @STORAGE, "log");
+
+# The program a child runs: every storage worker runs storage.
+sub role_of {
+    my ($name) = @_;
+    return $name =~ /\Astorage[0-9]+\z/ ? "storage" : $name;
+}
+sub is_storage { return role_of($_[0]) eq "storage" }
 
 # The hub is the process every other child talks to. Today that is this
 # parent, so a hub failure is the parent's own exit (children then see EOF
@@ -205,6 +227,12 @@ sub launch_child {
     }
 
     close $child_sock;
+    # Non-blocking: a child that stops reading must not stall the parent.
+    # What cannot be written now stays queued in the imsgbuf and goes out
+    # when select says the socket is writable (service_children).
+    my $fl = fcntl($parent_sock, F_GETFL, 0);
+    fcntl($parent_sock, F_SETFL, ($fl // 0) | O_NONBLOCK)
+        or die "fcntl O_NONBLOCK $name: $!";
     my $ib = Stash::Imsg->new(fileno($parent_sock))
         or die "imsgbuf_init $name: $!";
     $children{$name} = {
@@ -215,12 +243,15 @@ sub launch_child {
     return $pid;
 }
 
-# Compose and flush one imsg to a child. 1 on success, -1 on error.
-# Stash::Imsg dups fd, so the caller still owns (and closes) its copy.
+# Queue one imsg to a child and try one non-blocking write. 1 when it is
+# queued (sent now or later), -1 on error. Stash::Imsg dups fd, so the
+# caller still owns (and closes) its copy.
 sub imsg_send {
     my ($ch, $type, $data, $fd) = @_;
     return -1 if !$ch || !$ch->{ib};
-    return $ch->{ib}->send($type, $data // "", $fd // -1);
+    return -1 if $ch->{ib}->compose($type, $data // "", $fd // -1) != 1;
+    return -1 if $ch->{ib}->write < 0;
+    return 1;
 }
 
 # 1 when the child took the message, 0 otherwise. The caller's fd is
@@ -245,6 +276,182 @@ sub deny_to_net {
         join("\0", "A", "0", $why), -1, "net");
 }
 
+# ---- storage dispatch ----
+#
+# Each request takes named locks so two workers never interleave on one
+# object: a PUT writes the data file and the .meta with two renames, and a
+# reader between them would pair new data with the old .meta.
+#   object read (GET, HEAD)          k:bucket/key shared
+#   object write (PUT, DELETE,
+#     MPU_COMPLETE, MPU_ABORT)       k:bucket/key exclusive
+#   UploadPart                       u:bucket/uploadId shared (parts of one
+#                                    upload go in parallel)
+#   Complete and Abort also take     u:bucket/uploadId exclusive
+#   every bucket request             b:bucket shared
+#   MKBUCKET, RMBUCKET               b:bucket exclusive
+#   ListBuckets                      none
+# A waiting request also blocks later requests that want its locks, so a
+# writer is not starved by a stream of readers and one key keeps its order.
+my @rq;          # waiting requests: { data, fd, cid, reqno, locks, t }
+my %lock_sh;     # lock name -> shared holders
+my %lock_ex;     # lock name -> 1 while held exclusive
+
+sub request_locks {
+    my ($rest) = @_;
+    my ($method, $bucket, $key, undef, @hdr) = split /\0/, $rest // "", -1;
+    $method //= "";
+    $bucket //= "";
+    $key //= "";
+    return [] if $method eq "LISTBUCKETS" || $bucket eq "";
+    if ($method eq "MKBUCKET" || $method eq "RMBUCKET") {
+        return [["b:$bucket", 1]];
+    }
+    my @l = (["b:$bucket", 0]);
+    my ($upload) = map { /\Ax-stash-upload-id=(.*)\z/s ? $1 : () } @hdr;
+    if ($method eq "MPU_PART") {
+        push @l, ["u:$bucket/" . ($upload // ""), 0];
+    } elsif ($method eq "MPU_COMPLETE" || $method eq "MPU_ABORT") {
+        push @l, ["u:$bucket/" . ($upload // ""), 1], ["k:$bucket/$key", 1];
+    } elsif ($method eq "GET" || $method eq "HEAD") {
+        push @l, ["k:$bucket/$key", 0];
+    } elsif ($method eq "PUT" || $method eq "DELETE") {
+        push @l, ["k:$bucket/$key", 1];
+    }
+    # LIST and MPU_INIT: the bucket lock only.
+    return \@l;
+}
+
+sub locks_free {
+    my ($locks, $res_sh, $res_ex) = @_;
+    for my $l (@$locks) {
+        my ($n, $ex) = @$l;
+        return 0 if $lock_ex{$n} || $res_ex->{$n};
+        return 0 if $ex && (($lock_sh{$n} // 0) > 0 || $res_sh->{$n});
+    }
+    return 1;
+}
+
+sub locks_take {
+    my ($locks) = @_;
+    for my $l (@$locks) {
+        if ($l->[1]) { $lock_ex{$l->[0]} = 1 } else { $lock_sh{$l->[0]}++ }
+    }
+}
+
+sub locks_drop {
+    my ($locks) = @_;
+    for my $l (@{ $locks // [] }) {
+        my $n = $l->[0];
+        if ($l->[1]) {
+            delete $lock_ex{$n};
+        } elsif (--$lock_sh{$n} <= 0) {
+            delete $lock_sh{$n};
+        }
+    }
+}
+
+sub live_workers {
+    return grep { $children{$_} && $children{$_}{ready} } @STORAGE;
+}
+
+sub done_to_net {
+    my ($cid, $reqno, $keep) = @_;
+    forward($children{net}, Stash::MSG_DONE,
+        join("\0", $cid // "", $reqno // 0, $keep ? 1 : 0), -1, "net");
+}
+
+# Answer a request the parent cannot hand to storage, close the client fd
+# and tell net to close the connection.
+sub reply_503 {
+    my ($r, $why) = @_;
+    my $msg = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+        . "Retry-After: 1\r\nConnection: close\r\n\r\n";
+    if (defined $r->{fd} && $r->{fd} >= 0) {
+        if (open(my $h, "+<&=", $r->{fd})) {
+            send($h, $msg, MSG_DONTWAIT);
+            close $h;        # closes the fd
+        } else {
+            POSIX::close($r->{fd});
+        }
+        $r->{fd} = -1;
+    }
+    print STDERR "objd: " . Stash::req_label($r->{cid}, $r->{reqno})
+        . " 503 $why\n";
+    done_to_net($r->{cid}, $r->{reqno}, 0);
+}
+
+sub submit_request {
+    my ($data, $fd) = @_;
+    my ($cid, undef, undef, $rest, $reqno) = Stash::req_unpack($data);
+    my $r = { data => $data, fd => $fd, cid => $cid, reqno => $reqno // 0,
+        locks => request_locks($rest), t => Time::HiRes::time() };
+    if (!live_workers()) {
+        reply_503($r, "no storage process");
+        return;
+    }
+    if (@rq >= $QUEUE_MAX) {
+        reply_503($r, "storage queue full");
+        return;
+    }
+    push @rq, $r;
+    dispatch();
+}
+
+# Hand waiting requests to idle workers, oldest first, as their locks
+# allow.
+sub dispatch {
+    return if !@rq;
+    my @idle = grep { !$children{$_}{busy} } live_workers();
+    my (%res_sh, %res_ex, @keep);
+    for my $r (@rq) {
+        if (@idle && locks_free($r->{locks}, \%res_sh, \%res_ex)) {
+            my $w = shift @idle;
+            if (imsg_send($children{$w}, Stash::MSG_REQUEST, $r->{data},
+                $r->{fd}) == 1) {
+                POSIX::close($r->{fd});
+                $r->{fd} = -1;
+                delete $r->{data};
+                locks_take($r->{locks});
+                $children{$w}{busy} = $r;
+                next;
+            }
+            print STDERR "objd: forward to $w failed: $!\n";
+        }
+        # Still waiting: later requests may not take what it wants.
+        for my $l (@{ $r->{locks} }) {
+            if ($l->[1]) { $res_ex{$l->[0]} = 1 } else { $res_sh{$l->[0]} = 1 }
+        }
+        push @keep, $r;
+    }
+    @rq = @keep;
+}
+
+sub worker_idle {
+    my ($name) = @_;
+    my $ch = $children{$name} or return;
+    my $r = delete $ch->{busy} or return;
+    locks_drop($r->{locks});
+}
+
+# A worker died. Its request cannot be finished: tell net to close that
+# connection (the client sees EOF, or a short body). Waiting requests go
+# to the other workers; with none left they get a 503.
+sub worker_gone {
+    my ($name, $ch) = @_;
+    if (my $r = delete $ch->{busy}) {
+        locks_drop($r->{locks});
+        print STDERR "objd: " . Stash::req_label($r->{cid}, $r->{reqno})
+            . " aborted: $name exited\n";
+        done_to_net($r->{cid}, $r->{reqno}, 0);
+    }
+    if (!grep { $_ ne $name } live_workers()) {
+        reply_503($_, "no storage process") for @rq;
+        @rq = ();
+        return;
+    }
+    dispatch();
+}
+
 # MSG_BODY is not a data path. A client fd is forwarded, not bytes.
 # Today the parent is the hub: every child has one socketpair to the
 # parent and the parent routes between them. Later storage becomes the
@@ -259,6 +466,7 @@ sub route_message {
         # "R\0": the child finished startup (after its pledge).
         $children{$src_name}{ready} = 1 if $data =~ /\AR\0/ && $children{$src_name};
         POSIX::close($fd) if $fd >= 0;
+        dispatch() if is_storage($src_name);
         return;
     }
     if ($type == Stash::MSG_BODY) {
@@ -276,11 +484,13 @@ sub route_message {
             $method eq "MPU_INIT" ||
             $method eq "MPU_PART" || $method eq "MPU_COMPLETE" ||
             $method eq "MPU_ABORT")) {
-            forward($children{storage}, Stash::MSG_REQUEST, $data, $fd,
-                "storage");
+            submit_request($data, $fd);
         } else {
+            my ($cid, undef, undef, undef, $reqno) = Stash::req_unpack($data);
             print STDERR "objd: bad request from net dropped\n";
             POSIX::close($fd) if $fd >= 0;
+            # net holds the connection until DONE: let it close.
+            done_to_net($cid, $reqno, 0) if defined $cid;
         }
         return;
     }
@@ -305,9 +515,11 @@ sub route_message {
         POSIX::close($fd) if $fd >= 0;
         return;
     }
-    if ($src_name eq "storage" && $type == Stash::MSG_DONE) {
+    if (is_storage($src_name) && $type == Stash::MSG_DONE) {
+        worker_idle($src_name);
         forward($children{net}, Stash::MSG_DONE, $data, -1, "net");
         POSIX::close($fd) if $fd >= 0;
+        dispatch();
         return;
     }
     # storage writes HTTP on the client fd. It does not send the object back.
@@ -386,6 +598,7 @@ sub child_gone {
     }
     print "Child $name (pid $pid) exited\n";
     my $uptime = Time::HiRes::time() - $ch->{started};
+    worker_gone($name, $ch) if is_storage($name) && !$starting;
     undef $ch;
 
     die "$name exited during startup (" . describe_status($status) . ")\n"
@@ -446,11 +659,13 @@ sub service_children {
         $wait = $d if $d < $wait;
     }
     my @names = sort keys %children;
-    my $rin = "";
+    my ($rin, $win) = ("", "");
     for my $name (@names) {
         vec($rin, fileno($children{$name}{sock}), 1) = 1;
+        vec($win, fileno($children{$name}{sock}), 1) = 1
+            if $children{$name}{ib}->queuelen > 0;
     }
-    my $n = select($rin, undef, undef, $wait);
+    my $n = select($rin, $win, undef, $wait);
     # select returns -1 (not undef) on error, e.g. EINTR from a signal.
     if (!defined $n || $n < 0) {
         return if $!{EINTR};
@@ -469,6 +684,9 @@ sub service_children {
             drain_child($name);
             child_gone($name);
             next;
+        }
+        if (vec($win, fileno($ch->{sock}), 1) && $ch->{ib}->write < 0) {
+            print STDERR "objd: write to $name failed: $!\n";
         }
         next unless vec($rin, fileno($ch->{sock}), 1);
         if (!pump($name)) {
@@ -510,6 +728,7 @@ sub build_config {
         "buf_size=$BUF_SIZE",
         "pool_count=$POOL_COUNT",
         "fsync_data=$FSYNC_DATA",
+        "io_timeout=$IO_TIMEOUT",
         ""
     );
 }
@@ -626,8 +845,9 @@ print "Data dir: $DATA_DIR\n";
 ObjdPriv::check_can_run_as($USER, "objd");
 
 for my $name (@CHILD_ORDER) {
-    $SCRIPT{$name} = find_script($name)
-        or die "objd: cannot find the $name program (set OBJD_LIBEXEC)\n";
+    my $role = role_of($name);
+    $SCRIPT{$name} = find_script($role)
+        or die "objd: cannot find the $role program (set OBJD_LIBEXEC)\n";
 }
 
 my $foreground = $ENV{OBJD_FOREGROUND} // 0;

@@ -66,6 +66,29 @@ int stash_pread_full(int fd, void *buf, size_t count, off_t offset) {
     return 0;
 }
 
+/* Set when a client read or write failed during this request: the
+ * connection is then in an unknown state (half a response sent, or a
+ * body left unread) and must not be kept alive. */
+static int g_conn_broken;
+
+void
+stash_conn_broken_set(void)
+{
+	g_conn_broken = 1;
+}
+
+int
+stash_conn_broken(void)
+{
+	return g_conn_broken;
+}
+
+void
+stash_conn_broken_reset(void)
+{
+	g_conn_broken = 0;
+}
+
 /* Sequential write. send() so a socket gets MSG_NOSIGNAL; fall back for files. */
 int stash_write_full(int fd, const void *buf, size_t count) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -77,9 +100,13 @@ int stash_write_full(int fd, const void *buf, size_t count) {
             n = write(fd, p, left);
         if (n < 0) {
             if (errno == EINTR) continue;
+            g_conn_broken = 1;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            g_conn_broken = 1;
+            return -1;
+        }
         p += n;
         left -= (size_t)n;
     }
@@ -127,6 +154,9 @@ int stash_sendfile(int out_fd, int in_fd, off_t offset, size_t count) {
     }
 
     stash_bufpool_put(g_bufpool, buf);
+    /* The header went out already: a short body breaks the connection. */
+    if (ret != 0)
+        g_conn_broken = 1;
     return ret;
 }
 

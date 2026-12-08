@@ -73,6 +73,8 @@ my $data_dir = $cfg{data_dir} // "/var/minow";
 my $buf_size = $cfg{buf_size} // 65536;
 my $pool_count = $cfg{pool_count} // 128;
 my $fsync_data = $cfg{fsync_data} // 1;
+my $io_timeout = ($cfg{io_timeout} // "") =~ /\A[1-9][0-9]*\z/
+    ? $cfg{io_timeout} : 60;
 my $rc = Stash::init($data_dir, $buf_size, $pool_count, $fsync_data);
 die "storage: stash_init failed: $rc\n" if $rc != STASH_OK;
 print STDERR "storage: started, data_dir=$data_dir\n";
@@ -111,6 +113,9 @@ while (1) {
         POSIX::close($cfd);
         next;
     }
+    # A client that stops sending or reading fails its request after
+    # io_timeout seconds instead of holding this worker.
+    Stash::sock_timeouts($cfd, $io_timeout);
     my $close_after = (($flags // 0) & Stash::REQ_F_CLOSE) ? 1 : 0;
     my $t0 = Time::HiRes::time();
     Stash::resp_reset();
@@ -123,13 +128,20 @@ while (1) {
     my $log_method = $verb{$method // ""} // $method;
     serve($req, $cfd);
     POSIX::close($cfd);
-    my ($status, $bytes) = Stash::resp_info();
+    my ($status, $bytes, $broken) = Stash::resp_info();
+    # Keep the connection only after a whole response with nothing left
+    # unread: not after a failed client read or write, not when no
+    # response was written, and not after an error on a request with a
+    # body (the rest of the body may still be on the wire).
+    my $has_body = ($method // "") =~ /\A(?:PUT|MPU_PART|MPU_COMPLETE)\z/;
+    my $keep = !$close_after && !$broken && $status
+        && !($has_body && $status >= 400);
     my $ms = int((Time::HiRes::time() - $t0) * 1000);
     print STDERR "storage: " . Stash::req_label($cid, $reqno) . " "
         . Stash::log_clean($log_method, 16) . " " . obj_text($bucket, $key)
         . " " . ($status || "-") . " bytes=$bytes ms=$ms\n";
     $IB->send(Stash::MSG_DONE,
-        join("\0", $cid, $reqno // 0, $close_after ? 0 : 1), -1);
+        join("\0", $cid, $reqno // 0, $keep ? 1 : 0), -1);
 }
 
 # "bucket/key" as in the approved log format; "/" for the service root.

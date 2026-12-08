@@ -49,7 +49,8 @@ configured listen address.  The first and primary client is
 .Xr rclone 1 .
 
 .Nm objd
-forks four child processes communicating via
+forks its child processes (net, acl, one or more storage workers, log),
+communicating via
 .Xr imsg 3 -style
 message passing over
 .Xr socketpair 2 :
@@ -59,7 +60,10 @@ HTTP/S3 protocol handling, SigV4 verification
 .It acl
 Authorization decisions
 .It storage
-Disk I/O via libstash
+Disk I/O via libstash.
+There are
+.Ev OBJD_STORAGE_WORKERS
+of them; each serves one request at a time
 .It log
 Centralized logging
 .El
@@ -74,6 +78,26 @@ The storage layer uses
 for all hot-path operations: HMAC-SHA256 (via LibreSSL), CRC64-NVME,
 xxHash, packed metadata, and buffer-pooled I/O.  Object bytes never
 enter Perl scalars.
+.Sh STORAGE WORKERS
+The parent hands each request to an idle storage worker and queues it
+while all are busy, so a long download or a slow upload does not hold up
+other requests.  Requests on one object are kept apart: reads of a key
+run together, a write (PUT, DELETE, CompleteMultipartUpload,
+AbortMultipartUpload) waits for them and they wait for it, in arrival
+order; the parts of one upload go in parallel; creating or deleting a
+bucket waits for every request in that bucket.
+.Pp
+A worker gives up on a client that sends or reads nothing for
+.Ev OBJD_IO_TIMEOUT
+seconds and closes the connection.  If a worker dies during a request,
+that connection is closed.  A request that no worker can take (none is
+running, or the queue holds
+.Ev OBJD_QUEUE_MAX
+requests) is answered with 503 Service Unavailable.
+.Pp
+Each object is written as: fsync the temporary file, rename it into
+place, fsync the directory, on both disks of a mirrored data directory,
+and only then is the request answered.
 .Sh SUPERVISION
 The parent restarts a child that exits, waiting longer after each quick
 failure (see
@@ -126,8 +150,21 @@ Defaults: 1 and 30.
 A child that ran at least this many seconds starts again from the base
 delay.
 Default: 30
+.It Ev OBJD_STORAGE_WORKERS
+Number of storage worker processes, 1 to 64.
+Default: 4
+.It Ev OBJD_QUEUE_MAX
+Requests the parent holds while every storage worker is busy; beyond
+that it answers 503.
+Default: 256
+.It Ev OBJD_IO_TIMEOUT
+Seconds a storage worker waits on a client that sends or reads nothing.
+Default: 60
+.It Ev OBJD_FSYNC_DATA
+0 skips every fsync (file and directory): faster, not crash safe.
+Default: 1
 .It Ev OBJD_STARTUP_TIMEOUT
-Seconds to wait for all four children to report ready.
+Seconds to wait for all children to report ready.
 Default: 20
 .It Ev OBJD_LIBEXEC
 Directory holding the child programs (net, acl, storage, log), when they

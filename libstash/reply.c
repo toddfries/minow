@@ -50,6 +50,7 @@ stash_resp_reset(void)
 {
 	g_resp_status = 0;
 	g_resp_bytes = 0;
+	stash_conn_broken_reset();
 }
 
 int

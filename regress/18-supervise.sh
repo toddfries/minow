@@ -185,7 +185,7 @@ chmod 600 "$WORK/minow.conf"
 mkdir -p "$WORK/data"
 
 # shellcheck disable=SC2086
-${MINOW_WRAP:-} env OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER="$SVC_USER" \
+${MINOW_WRAP:-} env OBJD_STORAGE_WORKERS=1 OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER="$SVC_USER" \
     OBJD_DATA_DIR="$WORK/data" OBJD_CONF="$WORK/minow.conf" \
     OBJD_RESTART_BASE=0.5 OBJD_RESTART_STABLE=1 \
     $OBJD >"$LOG" 2>&1 &
@@ -312,7 +312,7 @@ fails_to_start() {
     _bw=$(workers)
     _rc=0
     # shellcheck disable=SC2086
-    ${MINOW_WRAP:-} env OBJD_LISTEN="127.0.0.1:19092" OBJD_USER="$SVC_USER" \
+    ${MINOW_WRAP:-} env OBJD_STORAGE_WORKERS=1 OBJD_LISTEN="127.0.0.1:19092" OBJD_USER="$SVC_USER" \
         OBJD_DATA_DIR="$WORK/dd" OBJD_CONF="$WORK/minow.conf.d" \
         OBJD_STARTUP_TIMEOUT=10 "$@" \
         $OBJD >"$WORK/fail.out" 2>"$WORK/fail.err" || _rc=$?
@@ -350,7 +350,7 @@ cp "$ROOT/regress/minow.conf" "$WORK/cwd/rel.conf"
 chmod 600 "$WORK/cwd/rel.conf"
 rc=0
 (cd "$WORK/cwd" && \
-    ${MINOW_WRAP:-} env OBJD_LISTEN="$HOST" OBJD_USER="$SVC_USER" \
+    ${MINOW_WRAP:-} env OBJD_STORAGE_WORKERS=1 OBJD_LISTEN="$HOST" OBJD_USER="$SVC_USER" \
     OBJD_DATA_DIR=reldata OBJD_CONF=rel.conf \
     OBJD_RESTART_BASE=0.5 OBJD_RESTART_STABLE=1 \
     $OBJD >"$WORK/d.out" 2>"$WORK/d.err") || rc=$?

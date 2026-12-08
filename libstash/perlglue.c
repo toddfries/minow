@@ -40,6 +40,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 static void
 hex16(const unsigned char *in, char *out)
@@ -170,6 +172,48 @@ static XS(xs_imsg_flush)
 	if (items != 1)
 		croak("Usage: $ib->flush");
 	XSRETURN_IV(imsgbuf_flush(imsg_self(aTHX_ ST(0), "flush")));
+}
+
+/* $ib->write: one non-blocking write attempt of what is queued.
+ * 0 written or would block (retry when writable), -1 error. */
+static XS(xs_imsg_write)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: $ib->write");
+	XSRETURN_IV(imsgbuf_write(imsg_self(aTHX_ ST(0), "write")));
+}
+
+/* $ib->queuelen: messages composed but not yet written. */
+static XS(xs_imsg_queuelen)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: $ib->queuelen");
+	XSRETURN_IV((IV)imsgbuf_queuelen(imsg_self(aTHX_ ST(0), "queuelen")));
+}
+
+/* Stash::sock_timeouts(fd, secs): SO_RCVTIMEO and SO_SNDTIMEO, so a
+ * stalled client cannot hold a storage worker for ever. 0 or -1. */
+static XS(xs_sock_timeouts)
+{
+	dXSARGS;
+	struct timeval tv;
+	int fd;
+
+	if (items != 2)
+		croak("Usage: Stash::sock_timeouts(fd, secs)");
+	fd = (int)SvIV(ST(0));
+	memset(&tv, 0, sizeof tv);
+	tv.tv_sec = (time_t)SvIV(ST(1));
+	if (fd < 0 || tv.tv_sec < 0)
+		XSRETURN_IV(-1);
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0)
+		XSRETURN_IV(-1);
+	XSRETURN_IV(0);
 }
 
 /* $ib->read: 1 data read, 0 EOF, -1 error. */
@@ -740,10 +784,11 @@ static XS(xs_resp_info)
 
 	if (items != 0)
 		croak("Usage: Stash::resp_info()");
-	EXTEND(SP, 2);
+	EXTEND(SP, 3);
 	ST(0) = sv_2mortal(newSViv(stash_resp_status()));
 	ST(1) = sv_2mortal(newSVuv(stash_resp_bytes()));
-	XSRETURN(2);
+	ST(2) = sv_2mortal(newSViv(stash_conn_broken()));
+	XSRETURN(3);
 }
 
 static XS(xs_resp_reset)
@@ -765,6 +810,9 @@ XS(boot_Stash)
 	newXS("Stash::Imsg::compose", xs_imsg_compose, __FILE__);
 	newXS("Stash::Imsg::flush", xs_imsg_flush, __FILE__);
 	newXS("Stash::Imsg::read", xs_imsg_read, __FILE__);
+	newXS("Stash::Imsg::write", xs_imsg_write, __FILE__);
+	newXS("Stash::Imsg::queuelen", xs_imsg_queuelen, __FILE__);
+	newXS("Stash::sock_timeouts", xs_sock_timeouts, __FILE__);
 	newXS("Stash::Imsg::get", xs_imsg_get, __FILE__);
 	newXS("Stash::Imsg::fd", xs_imsg_fd, __FILE__);
 	newXS("Stash::Imsg::DESTROY", xs_imsg_destroy, __FILE__);

@@ -172,7 +172,7 @@ else
 fi
 
 # shellcheck disable=SC2086
-${MINOW_WRAP:-} env OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" \
+${MINOW_WRAP:-} env OBJD_FOREGROUND=1 OBJD_STORAGE_WORKERS=2 OBJD_LISTEN="$HOST" \
     OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$DATA" \
     $OBJD >"$LOG" 2>&1 &
 OBJD_PID=$!
@@ -195,13 +195,16 @@ sleep 1
 mine="$OBJD_PID $(pgrep -P "$OBJD_PID" 2>/dev/null || true)"
 for role in parent net acl storage log; do
     want="objd: $role"
+    # OBJD_STORAGE_WORKERS=2: two storage workers, one of each other role
+    expect=1
+    [ "$role" = storage ] && expect=2
     n=0
     for p in $(pgrep -xf "$want" 2>/dev/null || true); do
         for m in $mine; do
             [ "$p" = "$m" ] && n=$((n + 1))
         done
     done
-    [ "$n" -eq 1 ] || fail "pgrep -xf \"$want\": $n of our processes, want 1"
+    [ "$n" -eq "$expect" ] || fail "pgrep -xf \"$want\": $n of our processes, want $expect"
     echo "ok: pgrep -xf \"$want\""
 done
 

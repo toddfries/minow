@@ -94,8 +94,10 @@ br_fill(struct stash_body *b)
 			continue;
 		break;
 	}
-	if (n < 0)
+	if (n < 0) {
+		stash_conn_broken_set();
 		return -1;
+	}
 	b->off = 0;
 	b->len = (size_t)n;
 	if (n == 0) {

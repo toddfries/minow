@@ -279,6 +279,9 @@ void stash_fini(void);
  * Storage serves one request at a time, so one flag is enough. */
 void stash_conn_set_close(int close_after);
 void stash_resp_reset(void);
+void stash_conn_broken_set(void);
+int stash_conn_broken(void);
+void stash_conn_broken_reset(void);
 extern int stash_fs_trace_fd;
 void stash_fs_trace(const char *, const char *, const char *);
 int stash_resp_status(void);
