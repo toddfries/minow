@@ -188,3 +188,20 @@ Serious means the pond is correct and the unique layer is real.
 MinOW is the package you install. objd is what `ps` shows.
 Deimos is why a bucket is allowed to stay dark until Thursday
 and still prove the hash when the radio opens.
+
+---
+
+## Future work register
+
+Items that are agreed in principle and not scheduled. Each links the
+document that holds the design.
+
+- **Scrub-convert `file` + `file.meta` into the single-file format.**
+  One file per object: a fixed 1024-byte versioned header (two 512-byte
+  copies, alternating, with a generation counter and a CRC64-NVME
+  checksum) followed by the object bytes. Metadata changes are
+  in-place `pwrite` into the header; a background scrub converts the
+  legacy two-file objects, verifying the hashes while it copies. Phases:
+  reader release, writer release, scrub, sealed bucket; rollback via
+  `stashctl unconvert`. Status: **DRAFT spec, awaiting Todd's review.**
+  See [doc/SPEC-OBJECT-FORMAT.md](doc/SPEC-OBJECT-FORMAT.md).
