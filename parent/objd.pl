@@ -251,6 +251,10 @@ if (!($ENV{OBJD_FOREGROUND} // 0)) {
     open STDERR, ">", "/dev/null";
 }
 
+# Process title "objd: parent", after backgrounding. Children are exec'd
+# and set their own role at the start of their run.
+Stash::set_title("objd", "parent");
+
 drop_privs($USER);
 
 my $config = build_config();

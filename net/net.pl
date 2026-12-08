@@ -30,6 +30,8 @@ BEGIN {
     }
 }
 use Stash;
+# Process title "objd: net" (before pledge).
+Stash::set_title("objd", "net");
 use ObjdPriv;
 use IO::Socket::IP;
 use IO::Select;

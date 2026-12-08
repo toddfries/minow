@@ -474,6 +474,41 @@ static XS(xs_rmbucket)
 	XSRETURN_IV(rc);
 }
 
+/* Stash::set_title(prog, role): process title "prog: role".
+ * OpenBSD: setprogname(prog) then setproctitle("%s", role), which ps
+ * shows as "prog: role". Assigning $0 there would show "perl: ...".
+ * Other systems: set Perl's $0 to "prog: role" (Linux ps/pgrep -f read
+ * the rewritten argv). */
+static XS(xs_set_title)
+{
+	dXSARGS;
+	const char *prog, *role;
+#ifndef __OpenBSD__
+	char title[128];
+	int n;
+#endif
+
+	if (items != 2)
+		croak("Usage: Stash::set_title(prog, role)");
+	prog = SvPV_nolen(ST(0));
+	role = SvPV_nolen(ST(1));
+#ifdef __OpenBSD__
+	setprogname(prog);
+	setproctitle("%s", role);
+#else
+	{
+		SV *zero = get_sv("0", GV_ADD);
+
+		n = snprintf(title, sizeof title, "%s: %s", prog, role);
+		if (n < 0 || (size_t)n >= sizeof title)
+			XSRETURN_IV(-1);
+		sv_setpv(zero, title);
+		SvSETMAGIC(zero);
+	}
+#endif
+	XSRETURN_IV(0);
+}
+
 static XS(xs_pledge)
 {
 	dXSARGS;
@@ -539,6 +574,7 @@ XS(boot_Stash)
 	newXS("Stash::mpu_complete", xs_mpu_complete, __FILE__);
 	newXS("Stash::mpu_abort", xs_mpu_abort, __FILE__);
 	newXS("Stash::write_full", xs_write_full, __FILE__);
+	newXS("Stash::set_title", xs_set_title, __FILE__);
 	newXS("Stash::pledge", xs_pledge, __FILE__);
 	newXS("Stash::unveil", xs_unveil, __FILE__);
 	XSRETURN_YES;

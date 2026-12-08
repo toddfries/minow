@@ -29,6 +29,8 @@ BEGIN {
     }
 }
 use Stash;
+# Process title "objd: acl" (before pledge).
+Stash::set_title("objd", "acl");
 use ObjdPriv;
 use Time::Local qw(timegm);
 use FindBin qw($Bin);

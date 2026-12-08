@@ -29,6 +29,9 @@ BEGIN {
     }
 }
 use ObjdPriv;
+use Stash;
+# Process title "objd: log" (before pledge).
+Stash::set_title("objd", "log");
 
 $| = 1;
 

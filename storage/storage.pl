@@ -31,6 +31,8 @@ BEGIN {
     }
 }
 use Stash;
+# Process title "objd: storage" (before pledge).
+Stash::set_title("objd", "storage");
 use ObjdPriv;
 use POSIX qw(setuid setgid getpwnam strftime);
 
