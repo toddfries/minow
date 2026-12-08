@@ -31,6 +31,7 @@ BEGIN {
     }
 }
 use Stash;
+use ObjdPriv;
 use Socket qw(AF_UNIX SOCK_STREAM);
 use IO::Handle;
 use Fcntl qw(F_SETFD);
@@ -194,17 +195,7 @@ sub reload_config {
 
 sub drop_privs {
     my ($user) = @_;
-    my @pw = getpwnam($user) or die "User $user not found";
-    # Supplementary groups first; setgid and setuid leave root's groups.
-    $) = "$pw[3] $pw[3]";
-    {
-        my @g = split ' ', $);
-        shift @g;
-        die "setgroups: $!" if grep { $_ != $pw[3] } @g;
-    }
-    setgid($pw[3]) or die "setgid: $!";
-    setuid($pw[2]) or die "setuid: $!";
-    print "Dropped privileges to $user\n";
+    ObjdPriv::drop_privileges($user, "objd");
 }
 
 print "objd $VERSION starting\n";
@@ -216,6 +207,10 @@ my ($net_p, $net_c) = create_socketpair();
 my ($acl_p, $acl_c) = create_socketpair();
 my ($sto_p, $sto_c) = create_socketpair();
 my ($log_p, $log_c) = create_socketpair();
+
+# Refuse before any child starts when this process cannot run as $USER,
+# so a non-root start for another user leaves no children behind.
+ObjdPriv::check_can_run_as($USER, "objd");
 
 $ENV{OBJD_CHILD} = 1;
 launch_child("net", "net/net.pl", $net_p, $net_c);
