@@ -100,3 +100,70 @@ regress_expect_lines() {
         exit 1
     fi
 }
+
+# Process titles without ps. OpenBSD ps right-aligns and pads its
+# columns, so "$(ps -o args= -p PID)" can be " objd: net" and an exact
+# string compare in the shell fails although pgrep -xf "objd: net"
+# matches (store0, efd7c42: 18-supervise "no child titled objd: net").
+# pgrep -xf "objd: ROLE" gives the pids with that exact title.
+
+# regress_kids PARENT: pids of PARENT's children, one per line.
+regress_kids() {
+    pgrep -P "$1" 2>/dev/null || true
+}
+
+# regress_titled TITLE: pids titled exactly TITLE, one per line.
+regress_titled() {
+    pgrep -xf "$1" 2>/dev/null || true
+}
+
+# regress_child_of PARENT ROLE: PARENT's children titled "objd: ROLE".
+regress_child_of() {
+    _rk_kids=" $(regress_kids "$1" | tr '\n' ' ') "
+    for _rk_p in $(regress_titled "objd: $2"); do
+        case "$_rk_kids" in
+        *" $_rk_p "*) echo "$_rk_p" ;;
+        esac
+    done
+}
+
+# regress_count_lines_of STRING: number of non-empty lines in STRING
+# (no padding, unlike OpenBSD wc/grep -c).
+regress_count_lines_of() {
+    printf '%s\n' "$1" | perl -lne 'chomp; $n++ if $_ ne ""; END { print $n + 0 }'
+}
+
+# regress_tree PID DEPTH: PID and its descendants down to DEPTH levels
+# (DEPTH 2 covers a wrapper, the objd parent and its children), one per
+# line. Perl splits on whitespace, so padding from OpenBSD tools is
+# dropped, and only numeric pids are followed.
+regress_tree() {
+    perl -e '
+        my ($root, $depth) = @ARGV;
+        my @level = grep { /^[0-9]+$/ } ($root);
+        my %seen;
+        for (my $d = 0; $d <= $depth && @level; $d++) {
+            my @next;
+            for my $p (@level) {
+                next if $seen{$p}++;
+                print "$p\n";
+                push @next, grep { /^[0-9]+$/ } split /\s+/,
+                    scalar(`pgrep -P $p 2>/dev/null`);
+            }
+            @level = @next;
+        }
+    ' "$1" "$2"
+}
+
+# regress_parent_of PID: PID if it is titled "objd: parent", else the
+# first descendant (two levels down) titled "objd: parent" (a wrapper or
+# env between the shell and objd). Prints nothing if there is none.
+regress_parent_of() {
+    _rp_titled=" $(regress_titled "objd: parent" | tr '\n' ' ') "
+    for _rp_d in $(regress_tree "$1" 2); do
+        case "$_rp_titled" in
+        *" $_rp_d "*) echo "$_rp_d"; return 0 ;;
+        esac
+    done
+    return 0
+}

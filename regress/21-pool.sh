@@ -228,10 +228,7 @@ echo "ok: timed-out GET closed after $got of 67108864 bytes (connection ${ms} ms
 
 # ---- 3. the only worker dies mid-request ----
 stall_get /pool/big 3 "$WORK/stall3.out"
-w=""
-for p in $(pgrep -P "$OBJD_PID"); do
-    [ "$(ps -o args= -p "$p")" = "objd: storage" ] && w=$p
-done
+w=$(regress_child_of "$OBJD_PID" storage | head -1)
 [ -n "$w" ] || fail "no storage worker"
 kill -9 "$w"
 sleep 0.2

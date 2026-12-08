@@ -70,18 +70,21 @@ fail() {
 cleanup() {
     regress_cleanup
     chmod 600 "$WORK/minow.conf" 2>/dev/null || true
+    # Each pid and all its descendants (a wrapper may sit above objd).
+    tree=""
     for p in $OBJD_PID $DAEMON_PIDS; do
         [ -n "$p" ] || continue
-        kids=$(pgrep -P "$p" 2>/dev/null || true)
-        kill $p $kids 2>/dev/null || true
+        tree="$tree $(regress_tree "$p" 3 | tr '\n' ' ')"
     done
+    [ -n "$tree" ] && kill $tree 2>/dev/null
     [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null || true
     sleep 1
+    tree=""
     for p in $OBJD_PID $DAEMON_PIDS; do
         [ -n "$p" ] || continue
-        kids=$(pgrep -P "$p" 2>/dev/null || true)
-        kill -9 $p $kids 2>/dev/null || true
+        tree="$tree $(regress_tree "$p" 3 | tr '\n' ' ')"
     done
+    [ -n "$tree" ] && kill -9 $tree 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -102,16 +105,10 @@ now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
 ge() { perl -e 'exit($ARGV[0] >= $ARGV[1] ? 0 : 1)' "$1" "$2"; }
 sub_() { perl -e 'printf "%.3f\n", $ARGV[0] - $ARGV[1]' "$1" "$2"; }
 
-# child_of PARENT ROLE: pid of PARENT's child titled "objd: ROLE"
+# child_of PARENT ROLE: pid of PARENT's child titled "objd: ROLE".
+# Uses pgrep -xf, not ps -o args= (padded on OpenBSD; see common.sh).
 child_of() {
-    for _p in $(pgrep -P "$1" 2>/dev/null || true); do
-        _a=$(ps -o args= -p "$_p" 2>/dev/null || true)
-        if [ "$_a" = "objd: $2" ]; then
-            echo "$_p"
-            return 0
-        fi
-    done
-    return 0
+    regress_child_of "$1" "$2"
 }
 
 # wait_new_child PARENT ROLE OLDPID SECONDS: print the replacement's pid
@@ -132,17 +129,7 @@ wait_new_child() {
 
 # title_count PARENT ROLE: processes titled "objd: ROLE" that belong to PARENT
 title_count() {
-    _c=0
-    for _p in $(pgrep -xf "objd: $2" 2>/dev/null || true); do
-        if [ "$_p" = "$1" ]; then
-            _c=$((_c + 1))
-            continue
-        fi
-        for _k in $(pgrep -P "$1" 2>/dev/null || true); do
-            [ "$_p" = "$_k" ] && _c=$((_c + 1))
-        done
-    done
-    echo "$_c"
+    regress_count_lines_of "$(regress_child_of "$1" "$2")"
 }
 
 gone() {
@@ -204,34 +191,48 @@ wait_serving || fail "objd does not serve"
 [ "$(unsigned_code)" = "403" ] || fail "unsigned GET / is not 403"
 echo "ok: started; signed 200, unsigned 403"
 
+# The pid the shell gave us ($!) must be the process titled
+# "objd: parent". If something sits in between (a wrapper), use the real
+# parent for the child lookups, and say so.
+PARENT=$(regress_parent_of "$OBJD_PID")
+[ -n "$PARENT" ] || fail "no process titled \"objd: parent\" under pid $OBJD_PID"
+logpid=$(sed -n 's/^objd running (pid \([0-9][0-9]*\)).*$/\1/p' "$LOG" | tail -1)
+[ "$logpid" = "$PARENT" ] \
+    || fail "log says objd running (pid $logpid), but the parent titled \"objd: parent\" is $PARENT"
+if [ "$PARENT" = "$OBJD_PID" ]; then
+    echo "ok: \$! ($OBJD_PID) is the process titled \"objd: parent\""
+else
+    echo "note: \$! is $OBJD_PID, the process titled \"objd: parent\" is $PARENT (using it)"
+fi
+
 # The credentials file is now unreadable to this user. A restarted acl
 # must still have the credentials (the parent opened it at startup).
 # (As root the file stays readable; the check then proves less.)
 chmod 000 "$WORK/minow.conf"
 
 for role in net acl storage log; do
-    old=$(child_of "$OBJD_PID" "$role")
+    old=$(child_of "$PARENT" "$role")
     [ -n "$old" ] || fail "no child titled \"objd: $role\""
     kill -9 "$old"
-    new=$(wait_new_child "$OBJD_PID" "$role" "$old" 10) \
+    new=$(wait_new_child "$PARENT" "$role" "$old" 10) \
         || fail "$role (pid $old) did not come back"
-    [ "$(title_count "$OBJD_PID" "$role")" -eq 1 ] \
+    [ "$(title_count "$PARENT" "$role")" -eq 1 ] \
         || fail "pgrep -xf \"objd: $role\": not exactly one of ours after restart"
     wait_serving || fail "requests fail after $role restarted"
     [ "$(unsigned_code)" = "403" ] || fail "unsigned not 403 after $role restarted"
     echo "ok: kill -9 $role: pid $old -> $new, same title, requests work"
     sleep 1.2     # longer than OBJD_RESTART_STABLE: the next kill starts fresh
 done
-kill -0 "$OBJD_PID" 2>/dev/null || fail "parent died"
+kill -0 "$PARENT" 2>/dev/null || fail "parent died"
 
 # Crash loop: three kills in a row, each right after the child returned.
 # delays are 0.5, 1, 2 seconds; the third restart must wait for the 2.
-prev=$(child_of "$OBJD_PID" net)
+prev=$(child_of "$PARENT" net)
 t3=""
 for n in 1 2 3; do
     t0=$(now)
     kill -9 "$prev"
-    prev=$(wait_new_child "$OBJD_PID" net "$prev" 15) \
+    prev=$(wait_new_child "$PARENT" net "$prev" 15) \
         || fail "net did not come back in crash loop round $n"
     t1=$(now)
     d=$(sub_ "$t1" "$t0")
@@ -246,7 +247,7 @@ sleep 1.5
 wait_serving || fail "requests fail after the crash loop"
 
 # acl killed with a request waiting on it: the request is refused, not hung.
-acl=$(child_of "$OBJD_PID" acl)
+acl=$(child_of "$PARENT" acl)
 kill -STOP "$acl"
 (unsigned_code > "$WORK/code.a") &
 APID=$!
@@ -255,20 +256,20 @@ kill -9 "$acl"
 wait $APID
 [ "$(cat "$WORK/code.a")" = "403" ] \
     || fail "request waiting on a killed acl got $(cat "$WORK/code.a"), want 403"
-new=$(wait_new_child "$OBJD_PID" acl "$acl" 10) || fail "acl did not come back"
+new=$(wait_new_child "$PARENT" acl "$acl" 10) || fail "acl did not come back"
 wait_serving || fail "requests fail after acl replaced"
 echo "ok: acl killed with a request waiting: 403, not a hang"
 
 # net killed while acl still owes it an answer: that answer must not be
 # applied to the next request of the replacement net.
-acl=$(child_of "$OBJD_PID" acl)
-net=$(child_of "$OBJD_PID" net)
+acl=$(child_of "$PARENT" acl)
+net=$(child_of "$PARENT" net)
 kill -STOP "$acl"
 (unsigned_code > "$WORK/code.x") &      # A: unsigned, acl would deny it
 XPID=$!
 sleep 1
 kill -9 "$net"
-newnet=$(wait_new_child "$OBJD_PID" net "$net" 10) || fail "net did not come back"
+newnet=$(wait_new_child "$PARENT" net "$net" 10) || fail "net did not come back"
 sleep 1.5
 (signed_code > "$WORK/code.b") &        # B: signed, acl would allow it
 BPID=$!
@@ -282,17 +283,17 @@ echo "ok: stale acl answer after a net restart is dropped (B got 200)"
 wait_serving || fail "requests fail after the stale-answer test"
 
 # SIGHUP: same children, still serving.
-before="$(pgrep -P "$OBJD_PID" | sort | tr '\n' ' ')"
-kill -HUP "$OBJD_PID"
+before="$(regress_kids "$PARENT" | sort | tr '\n' ' ')"
+kill -HUP "$PARENT"
 sleep 1
-after="$(pgrep -P "$OBJD_PID" | sort | tr '\n' ' ')"
+after="$(regress_kids "$PARENT" | sort | tr '\n' ' ')"
 [ "$before" = "$after" ] || fail "SIGHUP changed the children: $before -> $after"
 wait_serving || fail "requests fail after SIGHUP"
 echo "ok: SIGHUP keeps the same children"
 
 # The parent is the hub: kill -9 it and every child must follow (EOF).
-kids=$(pgrep -P "$OBJD_PID" | tr '\n' ' ')
-kill -9 "$OBJD_PID"
+kids=$(regress_kids "$PARENT" | tr '\n' ' ')
+kill -9 "$PARENT"
 wait "$OBJD_PID" 2>/dev/null || true
 OBJD_PID=""
 for k in $kids; do
@@ -360,6 +361,7 @@ for p in $(parents); do
     case " $bp " in *" $p "*) ;; *) DPID=$p ;; esac
 done
 [ -n "$DPID" ] || fail "no new \"objd: parent\" after the front process exited 0"
+echo "ok: daemon parent is pid $DPID, titled \"objd: parent\""
 DAEMON_PIDS="$DPID"
 for role in net acl storage log; do
     [ -n "$(child_of "$DPID" "$role")" ] \
@@ -398,7 +400,7 @@ done
 [ -d "$WORK/cwd/reldata" ] || fail "relative data dir was not created under the start directory"
 
 # SIGTERM: parent and children go, exit is clean.
-kids=$(pgrep -P "$DPID" | tr '\n' ' ')
+kids=$(regress_kids "$DPID" | tr '\n' ' ')
 kill "$DPID"
 gone "$DPID" 10 || fail "daemon ignored SIGTERM"
 for k in $kids; do
