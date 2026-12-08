@@ -66,7 +66,7 @@ trap 'cleanup; exit 129' HUP
 ME=$(id -un)
 # A user that exists and is not us.
 OTHER=""
-for u in root daemon bin nobody todd; do
+for u in root daemon bin nobody; do
     if [ "$u" != "$ME" ] && id -u "$u" >/dev/null 2>&1; then
         OTHER=$u
         break

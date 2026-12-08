@@ -61,7 +61,7 @@ my $config = "";
 }
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
-my $user = $cfg{user} // "todd";
+my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "net");
 
 my $listen_addr = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";

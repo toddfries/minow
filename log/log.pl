@@ -48,7 +48,7 @@ my $config = "";
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
 # Drop privileges
-my $user = $cfg{user} // "todd";
+my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "log");
 
 print STDERR "log: started\n";

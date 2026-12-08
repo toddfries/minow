@@ -56,7 +56,7 @@ my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 my $conf_path = $ENV{OBJD_CONF} // "/etc/minow.conf";
 my %credentials = load_conf($conf_path);
 
-my $user = $cfg{user} // "todd";
+my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "acl");
 
 print STDERR "acl: started\n";

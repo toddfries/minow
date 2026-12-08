@@ -76,7 +76,7 @@ sub abs_path_of {
 my $CONF_PATH = abs_path_of($ENV{OBJD_CONF} // "/etc/minow.conf");
 $ENV{OBJD_CONF} = $CONF_PATH;
 my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
-my $USER = $ENV{OBJD_USER} // "todd";
+my $USER = $ENV{OBJD_USER} // "_stash";
 my $DATA_DIR = join(":", map { abs_path_of($_) }
     grep { $_ ne "" } split(/:/, $ENV{OBJD_DATA_DIR} // "/var/minow"));
 my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 65536;

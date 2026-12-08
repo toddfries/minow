@@ -66,7 +66,7 @@ POSIX::close($fd) if defined $fd && $fd >= 0;
 
 my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, ($payload // "");
 
-my $user = $cfg{user} // "todd";
+my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "storage");
 
 my $data_dir = $cfg{data_dir} // "/var/minow";

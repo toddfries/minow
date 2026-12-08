@@ -66,7 +66,7 @@ Centralized logging
 
 The parent process retains root privileges only for binding the listen
 socket and forking children; all children drop to the unprivileged
-.Em todd
+.Em _stash
 user.
 
 The storage layer uses
@@ -105,7 +105,7 @@ Listen address and port.
 Default: 127.0.0.1:9000
 .It Ev OBJD_USER
 Unprivileged user for child processes.
-Default: todd
+Default: _stash
 .It Ev OBJD_DATA_DIR
 Root directory for bucket data.
 Default: /var/minow
