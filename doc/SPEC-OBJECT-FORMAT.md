@@ -131,9 +131,12 @@ Two things stand out:
   reader sees new data with the old `.meta` (or none). Today `Stash::head`
   reads only the `.meta`, so an object whose `.meta` is missing is a 404
   even though its data file exists.
-- **No directory is ever fsynced.** The renames are not durable across a
-  power cut, only the file contents are. The new format should fix that
-  where it matters (sections 5 and 7).
+- **Directories are fsynced (since part C).** After the renames on each
+  disk the containing directory is fsynced (and the parent of any
+  directory `mkdir_parents` creates), before the reply goes out; the same
+  for UploadPart and Complete. Order: fsync file, rename, fsync dir,
+  reply. `fsync_data=0` skips all three. regress/20-durable.sh checks the
+  order through the `STASH_FS_TRACE` hook.
 
 Complete (`stash_multipart_complete`): reads every part again to build
 the MD5-of-MD5s, writes `<key>.tmp.<pid>` at the primary disk, renames,

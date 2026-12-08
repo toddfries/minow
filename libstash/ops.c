@@ -49,6 +49,87 @@ static int stash_multipart_path(char *buf, size_t buf_len, const char *data_dir,
 
 /* Global config. data_dir is owned; cfg->data_dir may be ephemeral. */
 static struct stash_config g_cfg = {0};
+
+/* Durability helpers. Every object lands as: fsync the temp file,
+ * rename it into place, fsync the containing directory, and only then
+ * does the caller send its reply. With fsync_data off all three are
+ * skipped together (the operator chose speed over durability).
+ *
+ * STASH_FS_TRACE=<file> (regress only) appends one line per step:
+ * "fsync <path>", "rename <from> <to>", "dirsync <dir>", and reply.c
+ * adds "reply <status>", so a test can prove the order. */
+int stash_fs_trace_fd = -1;
+
+void
+stash_fs_trace(const char *ev, const char *a, const char *b)
+{
+    char line[2600];
+    int n;
+
+    if (stash_fs_trace_fd < 0)
+        return;
+    n = snprintf(line, sizeof line, "%d %s %s%s%s\n", (int)getpid(), ev,
+        a != NULL ? a : "", b != NULL ? " " : "", b != NULL ? b : "");
+    if (n > 0 && (size_t)n < sizeof line)
+        (void)write(stash_fs_trace_fd, line, (size_t)n);
+}
+
+static int
+fs_fsync(int fd, const char *path)
+{
+    if (!g_cfg.fsync_data)
+        return 0;
+    stash_fs_trace("fsync", path, NULL);
+    if (fsync(fd) != 0 && errno != EINVAL)
+        return -1;
+    return 0;
+}
+
+/* fsync the directory that holds file_path. */
+static int
+fs_dirsync(const char *file_path)
+{
+    char dir[1024];
+    const char *slash;
+    size_t n;
+    int fd, rc;
+
+    if (!g_cfg.fsync_data)
+        return 0;
+    slash = strrchr(file_path, '/');
+    if (slash == NULL) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else {
+        n = (size_t)(slash - file_path);
+        if (n == 0)
+            n = 1;
+        if (n >= sizeof dir)
+            return -1;
+        memcpy(dir, file_path, n);
+        dir[n] = '\0';
+    }
+    fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    stash_fs_trace("dirsync", dir, NULL);
+    rc = fsync(fd);
+    /* Some filesystems refuse fsync on a directory; that is not a
+     * failure of the write itself. */
+    if (rc != 0 && (errno == EINVAL || errno == EBADF))
+        rc = 0;
+    close(fd);
+    return rc;
+}
+
+static int
+fs_rename(const char *from, const char *to)
+{
+    if (rename(from, to) != 0)
+        return -1;
+    stash_fs_trace("rename", from, to);
+    return 0;
+}
 static char *g_data_dir_own;
 static char *g_disk[2];
 static int g_ndisks;
@@ -262,8 +343,8 @@ copy_to_tmp(const char *src, const char *dst, char *tmp, size_t tmplen)
     }
     stash_buf_release(b);
     b = NULL;
-    if (g_cfg.fsync_data)
-        fsync(out);
+    if (fs_fsync(out, tmp) != 0)
+        goto fail;
     close(in);
     close(out);
     return 0;
@@ -307,15 +388,18 @@ mirror_pair(const char *bucket, const char *key,
         unlink(otmp);
         return -1;
     }
-    if (rename(otmp, mirror) != 0) {
+    if (fs_rename(otmp, mirror) != 0) {
         unlink(otmp);
         unlink(mtmp);
         return -1;
     }
-    if (rename(mtmp, mm) != 0) {
+    if (fs_rename(mtmp, mm) != 0) {
         unlink(mtmp);
         return -1;
     }
+    /* Object and .meta share a directory: one dirsync covers both. */
+    if (fs_dirsync(mirror) != 0)
+        return -1;
     return 0;
 }
 
@@ -340,14 +424,21 @@ mkdir_parents(const char *file_path)
         if (*p != '/')
             continue;
         *p = '\0';
-        if (mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+        if (mkdir(tmp, 0755) == 0) {
+            /* A new directory is itself an entry in its parent. */
+            if (fs_dirsync(tmp) != 0)
+                return -1;
+        } else if (errno != EEXIST) {
             /* unveil hides parents such as /tmp. Keep walking. */
             if (errno != ENOENT && errno != EACCES && errno != EPERM)
                 return -1;
         }
         *p = '/';
     }
-    if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
+    if (mkdir(tmp, 0755) == 0) {
+        if (fs_dirsync(tmp) != 0)
+            return -1;
+    } else if (errno != EEXIST)
         return -1;
     return 0;
 }
@@ -403,6 +494,12 @@ int stash_init(const struct stash_config *cfg) {
     g_data_dir_own = owned;
     g_cfg = *cfg;
     g_cfg.data_dir = g_data_dir_own;
+    if (stash_fs_trace_fd < 0) {
+        const char *tr = getenv("STASH_FS_TRACE");
+        if (tr != NULL && tr[0] == '/')
+            stash_fs_trace_fd = open(tr,
+                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    }
 
     {
         char *colon = strchr(owned, ':');
@@ -718,8 +815,8 @@ int stash_put_body(const char *bucket, const char *key, int fd,
         goto out;
     }
 
-    if (g_cfg.fsync_data)
-        fsync(out_fd);
+    if (fs_fsync(out_fd, tmp_path) != 0)
+        goto out;
     close(out_fd);
     out_fd = -1;
 
@@ -755,19 +852,23 @@ int stash_put_body(const char *bucket, const char *key, int fd,
         goto out;
     if (stash_meta_write(meta_fd, key, &m) != 0)
         goto out;
-    if (g_cfg.fsync_data)
-        fsync(meta_fd);
+    if (fs_fsync(meta_fd, meta_tmp) != 0)
+        goto out;
     close(meta_fd);
     meta_fd = -1;
 
-    if (rename(tmp_path, obj_path) != 0)
+    if (fs_rename(tmp_path, obj_path) != 0)
         goto out;
     tmp_path[0] = '\0';
-    if (rename(meta_tmp, meta_path) != 0) {
+    if (fs_rename(meta_tmp, meta_path) != 0) {
         unlink(obj_path);
         goto out;
     }
     meta_tmp[0] = '\0';
+    if (fs_dirsync(obj_path) != 0) {
+        stash_digest_free(dg);
+        return STASH_ERR_IO;
+    }
     if (mirror_pair(bucket, key, obj_path, meta_path) != 0) {
         stash_digest_free(dg);
         return STASH_ERR_IO;
@@ -1031,8 +1132,12 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
     }
     
     stash_buf_release(buf);
-    if (g_cfg.fsync_data)
-        fsync(out_fd);
+    if (fs_fsync(out_fd, tmp_path) != 0) {
+        close(out_fd);
+        unlink(tmp_path);
+        stash_digest_free(dg);
+        return STASH_ERR_IO;
+    }
     close(out_fd);
     /* Same rule as put_fd: a real digest must match the bytes read. */
     if (payload_hash != NULL && payload_hash[0] != '\0' &&
@@ -1057,10 +1162,12 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
         }
     }
     stash_digest_free(dg);
-    if (rename(tmp_path, part_path) != 0) {
+    if (fs_rename(tmp_path, part_path) != 0) {
         unlink(tmp_path);
         return STASH_ERR_IO;
     }
+    if (fs_dirsync(part_path) != 0)
+        return STASH_ERR_IO;
     if (crc_b64 != NULL && crc_b64_cap >= 13)
         stash_crc64_b64(crc ^ CRC64_NVME_XOR, crc_b64);
     /* S3 part ETag: hex MD5 of the part bytes. */
@@ -1148,10 +1255,14 @@ int stash_multipart_complete(const char *bucket, const char *key,
     
     stash_buf_release(buf);
     
-    if (g_cfg.fsync_data) fsync(out_fd);
+    if (fs_fsync(out_fd, tmp_path) != 0) {
+        close(out_fd);
+        unlink(tmp_path);
+        return STASH_ERR_IO;
+    }
     close(out_fd);
     
-    if (rename(tmp_path, obj_path) != 0) {
+    if (fs_rename(tmp_path, obj_path) != 0) {
         unlink(tmp_path);
         return STASH_ERR_IO;
     }
@@ -1186,13 +1297,18 @@ int stash_multipart_complete(const char *bucket, const char *key,
             unlink(meta_tmp);
             return STASH_ERR_IO;
         }
-        if (g_cfg.fsync_data)
-            fsync(mfd);
-        close(mfd);
-        if (rename(meta_tmp, meta_path) != 0) {
+        if (fs_fsync(mfd, meta_tmp) != 0) {
+            close(mfd);
             unlink(meta_tmp);
             return STASH_ERR_IO;
         }
+        close(mfd);
+        if (fs_rename(meta_tmp, meta_path) != 0) {
+            unlink(meta_tmp);
+            return STASH_ERR_IO;
+        }
+        if (fs_dirsync(obj_path) != 0)
+            return STASH_ERR_IO;
         if (mirror_pair(bucket, key, obj_path, meta_path) != 0)
             return STASH_ERR_IO;
     }

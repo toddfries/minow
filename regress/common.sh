@@ -74,7 +74,12 @@ regress_cleanup() {
     fi
 }
 
+# Installed once: a script that sets its own trap after regress_conf
+# (and calls regress_cleanup from it) keeps that trap when it later calls
+# regress_track_pid.
 regress_install_trap() {
+    [ -n "${REGRESS_TRAP_SET:-}" ] && return 0
+    REGRESS_TRAP_SET=1
     trap 'regress_cleanup' EXIT
     trap 'regress_cleanup; exit 130' INT
     trap 'regress_cleanup; exit 143' TERM

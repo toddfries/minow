@@ -79,6 +79,12 @@ stash_http_header(int fd, int status, const char *reason, uint64_t content_lengt
 	conn = stash_conn_is_close() ? "Connection: close\r\n" : "";
 	g_resp_status = status;
 	g_resp_bytes = content_length;
+	if (stash_fs_trace_fd >= 0) {
+		char st[8];
+
+		snprintf(st, sizeof st, "%d", status);
+		stash_fs_trace("reply", st, NULL);
+	}
 	if (reason == NULL || reason[0] == '\0')
 		reason = "OK";
 	if (strchr(reason, '\r') != NULL || strchr(reason, '\n') != NULL)
