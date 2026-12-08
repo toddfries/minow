@@ -21,8 +21,9 @@ set -e
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 # acl reads its credential from this file, not from code.
-OBJD_CONF="$ROOT/regress/minow.conf"
-export OBJD_CONF
+. "$ROOT/regress/common.sh"
+regress_conf   # 0600 temp copy of regress/minow.conf
+regress_need curl
 
 PORT=19073
 HOST="127.0.0.1:$PORT"
@@ -41,6 +42,7 @@ fail() {
 }
 
 cleanup() {
+    regress_cleanup
     if [ -n "$OBJD_PID" ]; then
         kids=$(pgrep -P "$OBJD_PID" 2>/dev/null || true)
         kill $OBJD_PID $kids 2>/dev/null || true
@@ -52,6 +54,9 @@ cleanup() {
     rm -rf "$DATA" "$WORK" "$LOG"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 mkdir -p "$WORK" "$DATA"
 printf 'hello world' > "$WORK/body"
@@ -65,6 +70,7 @@ make -C "$ROOT/parent"
 OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$DATA" \
     "$ROOT/parent/obj/objd" >"$LOG" 2>&1 &
 OBJD_PID=$!
+regress_track_pid $OBJD_PID
 
 ready=0
 i=0

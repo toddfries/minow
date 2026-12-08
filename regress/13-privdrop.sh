@@ -27,8 +27,8 @@
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-OBJD_CONF="$ROOT/regress/minow.conf"
-export OBJD_CONF
+. "$ROOT/regress/common.sh"
+regress_conf   # 0600 temp copy of regress/minow.conf
 
 WORK=$(mktemp -d /tmp/minow-privdrop-XXXXXX)
 OBJD_PID=""
@@ -46,6 +46,7 @@ stop_objd() {
         kids=$(pgrep -P "$OBJD_PID" 2>/dev/null || true)
         kill $OBJD_PID $kids 2>/dev/null || true
         sleep 1
+        kids=$(pgrep -P "$OBJD_PID" 2>/dev/null || true)
         kill -9 $OBJD_PID $kids 2>/dev/null || true
         wait "$OBJD_PID" 2>/dev/null || true
         OBJD_PID=""
@@ -53,10 +54,14 @@ stop_objd() {
 }
 
 cleanup() {
+    regress_cleanup
     stop_objd
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 ME=$(id -un)
 # A user that exists and is not us.

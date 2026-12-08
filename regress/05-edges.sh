@@ -18,17 +18,22 @@ set -e
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 # acl reads its credential from this file, not from code.
-OBJD_CONF="$ROOT/regress/minow.conf"
-export OBJD_CONF
+. "$ROOT/regress/common.sh"
+regress_conf   # 0600 temp copy of regress/minow.conf
+regress_need curl rclone
 HOST=127.0.0.1:19076
 rm -rf /tmp/minow_edges
 mkdir -p /tmp/minow_edges
 OBJD_FOREGROUND=1 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_edges \
     OBJD_LISTEN=$HOST perl parent/objd.pl >/tmp/minow_edges.log 2>&1 &
 PID=$!
+regress_track_pid $PID
 sleep 0.4
-cleanup() { kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true; }
+cleanup() { regress_cleanup; kill $PID 2>/dev/null || true; wait $PID 2>/dev/null || true; }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 sign() {
     # shellcheck disable=SC2046

@@ -23,8 +23,9 @@ echo "=== Testing rclone basic operations ==="
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 # acl reads its credential from this file, not from code.
-OBJD_CONF="$ROOT/regress/minow.conf"
-export OBJD_CONF
+. "$ROOT/regress/common.sh"
+regress_conf   # 0600 temp copy of regress/minow.conf
+regress_need rclone
 
 rm -rf /tmp/minow_test /tmp/testdata /tmp/hello.out
 mkdir -p /tmp/minow_test
@@ -32,6 +33,7 @@ mkdir -p /tmp/minow_test
 # Start objd in background
 OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19001 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
 OBJD_PID=$!
+regress_track_pid $OBJD_PID
 
 # Give it time to start
 sleep 2

@@ -23,12 +23,15 @@ echo "=== Testing imsg protocol ==="
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 # acl reads its credential from this file, not from code.
-OBJD_CONF="$ROOT/regress/minow.conf"
-export OBJD_CONF
+. "$ROOT/regress/common.sh"
+regress_conf   # 0600 temp copy of regress/minow.conf
+regress_tmpdir
+OBJD_LOG="$REGRESS_TMPDIR/objd.log"
 
 # Start objd in background
-OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd &
+OBJD_FOREGROUND=1 OBJD_LISTEN=127.0.0.1:19000 OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR=/tmp/minow_test ./parent/obj/objd >"$OBJD_LOG" 2>&1 &
 OBJD_PID=$!
+regress_track_pid $OBJD_PID
 
 # Give it time to start
 sleep 2
@@ -50,8 +53,23 @@ fi
 
 echo "imsg protocol: parent + $CHILD_COUNT children alive"
 
-# Cleanup
+# Shutdown: SIGTERM, then check the log for warnings from the shutdown path.
 kill $OBJD_PID 2>/dev/null
 wait $OBJD_PID 2>/dev/null || true
+sleep 1
+cat "$OBJD_LOG"
+if grep -q "Can't kill" "$OBJD_LOG"; then
+    echo "FAIL: objd warned while shutting down" >&2
+    exit 1
+fi
+if ! grep -q "Shutting down" "$OBJD_LOG"; then
+    echo "FAIL: objd did not run its shutdown path" >&2
+    exit 1
+fi
+regress_stop_pids
+if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 19000 >/dev/null 2>&1; then
+    echo "FAIL: something still listening on 19000 after shutdown" >&2
+    exit 1
+fi
 
 echo "imsg smoke test passed"
