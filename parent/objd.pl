@@ -158,6 +158,11 @@ my $STARTUP_TIMEOUT = num_env($ENV{OBJD_STARTUP_TIMEOUT}, 20);
 my $STORAGE_WORKERS = int(num_env($ENV{OBJD_STORAGE_WORKERS}, 4));
 $STORAGE_WORKERS = 1 if $STORAGE_WORKERS < 1;
 $STORAGE_WORKERS = 64 if $STORAGE_WORKERS > 64;
+# Shuttles ply the disk leg of the circuit. One pool for the machine,
+# not one per connection. On a spinning disk set this to 2 per data disk.
+my $SHUTTLES = int(num_env($ENV{OBJD_SHUTTLES}, 8));
+$SHUTTLES = 1 if $SHUTTLES < 1;
+$SHUTTLES = 64 if $SHUTTLES > 64;
 # Requests waiting for a worker; beyond this the parent answers 503.
 my $QUEUE_MAX = int(num_env($ENV{OBJD_QUEUE_MAX}, 256));
 $QUEUE_MAX = 1 if $QUEUE_MAX < 1;
@@ -181,14 +186,21 @@ $SOCK_BUF = 65536 if $SOCK_BUF < 65536;
 $SOCK_BUF = 2 * 1024 * 1024 if $SOCK_BUF > 2 * 1024 * 1024;
 
 my @STORAGE = map { "storage$_" } 0 .. $STORAGE_WORKERS - 1;
-my @CHILD_ORDER = ("net", "acl", @STORAGE, "log");
+my @SHUTTLE = map { "shuttle$_" } 0 .. $SHUTTLES - 1;
+my @CHILD_ORDER = ("net", "acl", @STORAGE, @SHUTTLE, "log");
+my @wired;       # shuttle index => 1 once the data socketpair is sent
+my @circ_on;     # circuit transfers holding locks
 
-# The program a child runs: every storage worker runs storage.
+# The program a child runs: every storage worker runs storage,
+# every shuttle runs shuttle.
 sub role_of {
     my ($name) = @_;
-    return $name =~ /\Astorage[0-9]+\z/ ? "storage" : $name;
+    return "storage" if $name =~ /\Astorage[0-9]+\z/;
+    return "shuttle" if $name =~ /\Ashuttle[0-9]+\z/;
+    return $name;
 }
 sub is_storage { return role_of($_[0]) eq "storage" }
+sub is_shuttle { return role_of($_[0]) eq "shuttle" }
 
 # The hub is the process every other child talks to. Today that is this
 # parent, so a hub failure is the parent's own exit (children then see EOF
@@ -365,6 +377,79 @@ sub deny_to_net {
 # A waiting request also blocks later requests that want its locks, so a
 # writer is not starved by a stream of readers and one key keeps its order.
 my @rq;          # waiting requests: { data, fd, cid, reqno, locks, t }
+
+# Data socketpair for shuttle index $i: one end to net, one to the
+# shuttle. Parent closes both after imsg dups them, so EOF tracks the
+# peer and object bytes never sit in this process.
+sub wire_one {
+    my ($i) = @_;
+    my $net = $children{net};
+    my $sh = $children{ $SHUTTLE[$i] };
+    return 0 if !$net || !$net->{ready} || !$sh || !$sh->{ready};
+    return 1 if $wired[$i];
+    my ($a, $b) = create_socketpair();
+    my $ok1 = imsg_send($net, Stash::MSG_CIRCUIT, "LINK\0disk\0$i", fileno($a));
+    my $ok2 = imsg_send($sh, Stash::MSG_CIRCUIT, "LINK\0net\0$i", fileno($b));
+    close($a);
+    close($b);
+    if ($ok1 == 1 && $ok2 == 1) {
+        $wired[$i] = 1;
+        return 1;
+    }
+    $wired[$i] = 0;
+    return 0;
+}
+
+sub wire_ready_links {
+    for my $i (0 .. $#SHUTTLE) {
+        wire_one($i);
+    }
+}
+
+sub circuit_drop_all {
+    locks_drop($_->{locks}) for @circ_on;
+    @circ_on = ();
+    @rq = grep { !$_->{circuit} } @rq;
+}
+
+sub circuit_off {
+    my ($cid, $reqno) = @_;
+    my @keep;
+    for my $r (@circ_on) {
+        if (($r->{cid} // "") eq $cid && ($r->{reqno} // 0) == $reqno) {
+            locks_drop($r->{locks});
+            next;
+        }
+        push @keep, $r;
+    }
+    @circ_on = @keep;
+    @rq = grep {
+        !( $_->{circuit} && ($_->{cid} // "") eq $cid
+            && ($_->{reqno} // 0) == $reqno )
+    } @rq;
+    dispatch();
+}
+
+sub circuit_from_net {
+    my ($data) = @_;
+    if ($data =~ /\AOFF\0([0-9a-f]{16})\0(\d+)/) {
+        circuit_off($1, $2 + 0);
+        return;
+    }
+    my ($cid, undef, undef, $rest, $reqno) = Stash::req_unpack($data);
+    if (!defined $cid) {
+        print STDERR "objd: bad circuit request\n";
+        return;
+    }
+    if (@rq + @circ_on >= $QUEUE_MAX) {
+        imsg_send($children{net}, Stash::MSG_CIRCUIT,
+            join("\0", "NO", $cid, $reqno, "queue"), -1);
+        return;
+    }
+    push @rq, { circuit => 1, cid => $cid, reqno => $reqno // 0,
+        locks => request_locks($rest), fd => -1 };
+    dispatch();
+}
 my %lock_sh;     # lock name -> shared holders
 my %lock_ex;     # lock name -> 1 while held exclusive
 
@@ -476,7 +561,14 @@ sub dispatch {
     my @idle = grep { !$children{$_}{busy} } live_workers();
     my (%res_sh, %res_ex, @keep);
     for my $r (@rq) {
-        if (@idle && locks_free($r->{locks}, \%res_sh, \%res_ex)) {
+        if ($r->{circuit} && locks_free($r->{locks}, \%res_sh, \%res_ex)) {
+            locks_take($r->{locks});
+            push @circ_on, $r;
+            imsg_send($children{net}, Stash::MSG_CIRCUIT,
+                join("\0", "ON", $r->{cid}, $r->{reqno}), -1);
+            next;
+        }
+        if (!$r->{circuit} && @idle && locks_free($r->{locks}, \%res_sh, \%res_ex)) {
             my $w = shift @idle;
             if (imsg_send($children{$w}, Stash::MSG_REQUEST, $r->{data},
                 $r->{fd}) == 1) {
@@ -538,12 +630,18 @@ sub route_message {
         # "R\0": the child finished startup (after its pledge).
         $children{$src_name}{ready} = 1 if $data =~ /\AR\0/ && $children{$src_name};
         POSIX::close($fd) if $fd >= 0;
+        wire_ready_links() if $data =~ /\AR\0/;
         dispatch() if is_storage($src_name);
         flush_log_pending() if $src_name eq "log";
         return;
     }
     if ($type == Stash::MSG_BODY) {
         print STDERR "objd: BODY frame from $src_name rejected\n";
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
+    if ($src_name eq "net" && $type == Stash::MSG_CIRCUIT) {
+        circuit_from_net($data);
         POSIX::close($fd) if $fd >= 0;
         return;
     }
@@ -696,6 +794,11 @@ sub child_gone {
         # net's waiting requests died with it; acl will still answer them.
         $auth_discard += $auth_pending;
         $auth_pending = 0;
+        circuit_drop_all();
+        @wired = ();
+    } elsif (is_shuttle($name)) {
+        my ($i) = $name =~ /(\d+)\z/;
+        $wired[$i] = 0 if defined $i;
     }
     schedule_restart($name, $uptime);
 }
@@ -866,6 +969,7 @@ sub build_config {
         "keepalive_idle=$KEEPALIVE_IDLE",
         "max_conns=$MAX_CONNS",
         "sock_buf=$SOCK_BUF",
+        "shuttles=$SHUTTLES",
         "syslog=" . ($DAEMON ? 1 : 0),
         ""
     );

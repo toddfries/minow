@@ -2,7 +2,10 @@
 
 Status: Problem 1 is built (idle-since-last-byte timers, max_conns,
 CompleteMultipartUpload 200 + spaces and a 24h done-marker). Problem 2
-is still a proposal. Written 2026-12-08; timers landed 2026-12-08.
+is built for PUT and GET: net keeps the client socket, disk shuttles
+carry one chunk on a direct socketpair, route `net,disk` (a later hop
+is another station on the same frame). Multipart part upload still
+uses a storage worker. Written 2026-12-08; timers landed 2026-12-08.
 Line numbers in the "today" tables were as of `9063b3d`. Decisions
 still open are marked **DECIDE**.
 

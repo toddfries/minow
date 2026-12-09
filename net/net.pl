@@ -35,6 +35,7 @@ Stash::set_title("objd", "net");
 use ObjdPriv;
 use IO::Socket::IP;
 use IO::Select;
+use IO::Handle;
 use Socket qw(IPPROTO_TCP TCP_NODELAY);
 use POSIX qw(setuid setgid getpwnam);
 use Time::HiRes ();
@@ -67,6 +68,8 @@ my $keepalive_idle = ($cfg{keepalive_idle} // "") =~ /\A[1-9][0-9]*\z/
 my $max_conns = ($cfg{max_conns} // "") =~ /\A[1-9][0-9]*\z/ ? $cfg{max_conns} : 1024;
 my $sock_buf = ($cfg{sock_buf} // "") =~ /\A[1-9][0-9]*\z/
     ? $cfg{sock_buf} : (2 * 1024 * 1024);
+my $want_shuttles = ($cfg{shuttles} // "") =~ /\A[1-9][0-9]*\z/
+    ? $cfg{shuttles} : 8;
 
 my $user = $cfg{user} // "_stash";
 ObjdPriv::drop_privileges($user, "net");
@@ -97,7 +100,15 @@ setsockopt($server, IPPROTO_TCP, TCP_NODELAY, 1)
 if (Stash::sock_buffers(fileno($server), $sock_buf) != 0) {
     print STDERR "net: sock_buffers on listener: $!\n";
 }
-print STDERR "net: listening on $listen_addr\n";
+# "listening" is printed once every disk shuttle is linked, so a client
+# cannot arrive before the circuit exists.
+my $listening = 0;
+sub maybe_listen {
+    return if $listening;
+    return if Stash::circuit_nlinks() < $want_shuttles;
+    print STDERR "net: listening on $listen_addr\n";
+    $listening = 1;
+}
 Stash::pledge("stdio inet unix sendfd recvfd") == 0
     or die "net: pledge: $!";
 # Startup is done: tell the parent (its handshake waits for this).
@@ -130,10 +141,18 @@ my %pending_hdr;    # fileno => { sock, buf, last_io }
 my %conn_info;
 # connection id => fileno, to find the connection when storage reports DONE
 my %conn_by_id;
+my %circ_wait;   # "cid\0reqno" => pend, while the parent has not said ON
+my %circ_live;   # xfer id => state for the log line and the lock release
+my %circ_owner;  # shuttle fd => select handle (alias, not closed)
+my %circ_fh;     # fd => 1 while it is in the select set for the circuit
 
 while (1) {
     expire_header_waits($sel);
-    my @ready = $sel->can_read(1);
+    circuit_service();
+    my @ready = wait_ready();
+    # A shuttle-only wakeup returns no handle. Pump before the header
+    # dispatch so the chunk is not left sitting until the next timeout.
+    circuit_service();
     for my $fh (@ready) {
         if (fileno($fh) == fileno($server)) {
             my $client = $server->accept();
@@ -175,10 +194,53 @@ while (1) {
             $sel->add($client);
         } elsif (fileno($fh) == fileno(STDIN)) {
             drain_parent();
+        } elsif ($circ_fh{fileno($fh)}) {
+            circuit_service();
         } else {
             read_more_headers($sel, $fh);
         }
     }
+}
+
+# Block in select on the listening socket, the parent pipe, header
+# reads, and every circuit fd that wants read or write. A closed send
+# window parks here. A readable shuttle or a writable client wakes at
+# once. Returned handles are only the ones the header loop owns.
+sub wait_ready {
+    my $rin = "";
+    my $win = "";
+    my $mark = sub {
+        my ($bits, $fd) = @_;
+        return if !defined $fd || $fd < 0;
+        vec($$bits, $fd, 1) = 1;
+    };
+    $mark->(\$rin, fileno($server));
+    $mark->(\$rin, fileno(STDIN));
+    for my $fn (keys %pending_hdr) {
+        $mark->(\$rin, $fn);
+    }
+    for (my $i = 0; $i < Stash::circuit_nfds(); $i++) {
+        my ($fd, $rw) = Stash::circuit_fd_at($i);
+        next if !defined $fd || !$rw;
+        $mark->(\$rin, $fd) if $rw & 1;
+        $mark->(\$win, $fd) if $rw & 2;
+    }
+    my $n = CORE::select($rin, $win, undef, 1);
+    return () if !defined $n || $n <= 0;
+    my @out;
+    my $take = sub {
+        my ($fh) = @_;
+        my $fd = fileno($fh);
+        return if !defined $fd || $fd < 0;
+        push @out, $fh if vec($rin, $fd, 1);
+    };
+    $take->($server);
+    $take->(\*STDIN);
+    for my $fn (keys %pending_hdr) {
+        my $st = $pending_hdr{$fn};
+        $take->($st->{sock}) if $st && $st->{sock};
+    }
+    return @out;
 }
 
 sub peer_text {
@@ -292,6 +354,10 @@ sub drain_parent {
 
 sub parent_message {
     my ($type, $payload, $fd) = @_;
+    if (defined $type && $type == Stash::MSG_CIRCUIT) {
+        circuit_ctrl($payload // "", $fd);
+        return;
+    }
     POSIX::close($fd) if defined $fd && $fd >= 0;
     if (!defined $type || $type < 0 || $type == Stash::MSG_SHUTDOWN) {
         print STDERR "net: parent closed\n";
@@ -512,10 +578,219 @@ sub queue_auth {
     };
 }
 
+sub watch_circ_fd {
+    my ($fd) = @_;
+    return if $circ_fh{$fd};
+    if (my $ci = $conn_info{$fd}) {
+        my $sock = $ci->{sock};
+        $sel->add($sock) if $sock && !$sel->exists($sock);
+        $circ_fh{$fd} = 1;
+        return;
+    }
+    # Shuttle socket. Alias it for select only; C reads the bytes.
+    open(my $fh, "+<&=", $fd) or return;
+    binmode($fh, ":unix");
+    $sel->add($fh);
+    $circ_owner{$fd} = $fh;
+    $circ_fh{$fd} = 1;
+}
+
+sub unwatch_circ_fd {
+    my ($fd) = @_;
+    return if !$circ_fh{$fd};
+    delete $circ_fh{$fd};
+    if (my $ci = $conn_info{$fd}) {
+        my $sock = $ci->{sock};
+        $sel->remove($sock) if $sock && $sel && $sel->exists($sock);
+        return;
+    }
+    my $fh = delete $circ_owner{$fd};
+    return if !$fh;
+    $sel->remove($fh) if $sel && $sel->exists($fh);
+}
+
+sub want_circuit {
+    my ($pend) = @_;
+    my $op = $pend->{op} // "";
+    my $key = $pend->{key} // "";
+    my $h = $pend->{headers};
+    return 0 if $key eq "";
+    return 1 if $op eq "GET";
+    return 0 if $op ne "PUT";
+    my $sha = $h->{"x-amz-content-sha256"} // "";
+    return 0 if $sha =~ /^STREAMING-AWS4-/i;
+    my $dcl = $h->{"x-amz-decoded-content-length"};
+    return 0 if defined $dcl && $dcl ne "" && $dcl !~ /^\d+$/;
+    return 1;
+}
+
+sub put_framing {
+    my ($pend) = @_;
+    my $h = $pend->{headers};
+    my $clen = $pend->{clen} // "0";
+    my $te = lc($h->{"transfer-encoding"} // "");
+    my $ce = lc($h->{"content-encoding"} // "");
+    $te =~ s/\s+//g;
+    $ce =~ s/\s+//g;
+    my $chunked = ($te eq "chunked" || $ce eq "aws-chunked") ? 1 : 0;
+    my $dcl = $h->{"x-amz-decoded-content-length"};
+    my ($size, $known) = ($clen, 1);
+    if ($chunked) {
+        if (defined $dcl && $dcl =~ /^\d+$/) {
+            $size = $dcl;
+        } else {
+            ($size, $known) = ("0", 0);
+        }
+    }
+    return ($size, $chunked, $known);
+}
+
+sub circuit_go {
+    my ($pend) = @_;
+    my $sock = $pend->{sock};
+    my $headers = $pend->{headers};
+    if (($pend->{op} // "") eq "PUT" &&
+        ($headers->{expect} // "") =~ /100-continue/i) {
+        write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    my $ci = $conn_info{fileno($sock)} // {};
+    my $flags = $ci->{close} ? Stash::REQ_F_CLOSE : 0;
+    my $payload = join("\0", $pend->{op}, $pend->{bucket}, $pend->{key},
+        $pend->{clen},
+        map { "$_=" . $headers->{$_} } sort keys %$headers);
+    my $packed = Stash::req_pack($ci->{id}, $ci->{addr}, $ci->{port},
+        $payload, $ci->{n} // 0, $flags);
+    if ($IB->send(Stash::MSG_CIRCUIT, $packed, -1) != 1) {
+        print STDERR "net: circuit go: $!\n";
+        send_error($sock, 500, "Internal Server Error");
+        finish_client($pend->{sel}, $sock);
+        return;
+    }
+    $ci->{held} = 1;
+    $pend->{sel}->remove($sock) if $pend->{sel} && $pend->{sel}->exists($sock);
+    $pend->{t_wait} = Time::HiRes::time();
+    $circ_wait{ ($ci->{id} // "") . "\0" . ($ci->{n} // 0) } = $pend;
+}
+
+sub circuit_release {
+    my ($rec, $http, $bytes) = @_;
+    my $ci = $rec->{ci};
+    my $sock = $rec->{sock};
+    my $ms = int((Time::HiRes::time() - ($rec->{t0} // Time::HiRes::time())) * 1000);
+    if ($ci) {
+        print STDERR "shuttle: " . Stash::req_label($ci->{id}, $ci->{n}) . " "
+            . Stash::log_clean($rec->{method}, 16) . " "
+            . obj_text($rec->{bucket}, $rec->{key}) . " "
+            . ($http || "-") . " bytes=" . ($bytes || 0) . " ms=$ms\n";
+        $IB->send(Stash::MSG_CIRCUIT,
+            join("\0", "OFF", $ci->{id}, $ci->{n}), -1);
+        $ci->{held} = 0;
+    }
+    my $keep = $ci && !$ci->{close} && defined $http && $http >= 200 && $http < 400;
+    if (!$keep || !$sock) {
+        if ($ci && $sock) {
+            my $fn = fileno($sock);
+            unwatch_circ_fd($fn) if defined $fn;
+            delete $conn_info{$fn} if defined $fn;
+            conn_closed($ci);
+            close $sock;
+        }
+        return;
+    }
+    unwatch_circ_fd(fileno($sock));
+    $sock->blocking(0);
+    Stash::tcp_nodelay(fileno($sock), 1);
+    my $now = Time::HiRes::time();
+    $ci->{last_io} = $now;
+    my $fn = fileno($sock);
+    $pending_hdr{$fn} = { sock => $sock, buf => "", last_io => $now };
+    $ci->{sel}->add($sock) if $ci->{sel} && !$ci->{sel}->exists($sock);
+}
+
+sub circuit_service {
+    Stash::circuit_pump();
+    Stash::circuit_tick($io_idle);
+    while (my @r = Stash::circuit_take()) {
+        my ($id, $http, $bytes) = @r;
+        my $rec = delete $circ_live{$id} or next;
+        circuit_release($rec, $http, $bytes);
+    }
+    my $now = Time::HiRes::time();
+    for my $k (keys %circ_wait) {
+        my $pend = $circ_wait{$k};
+        next if $now - ($pend->{t_wait} // $now) < $io_idle;
+        delete $circ_wait{$k};
+        my $ci = $conn_info{fileno($pend->{sock})} // {};
+        $IB->send(Stash::MSG_CIRCUIT,
+            join("\0", "OFF", $ci->{id} // "", $ci->{n} // 0), -1);
+        send_error($pend->{sock}, 503, "Service Unavailable");
+        finish_client($pend->{sel}, $pend->{sock});
+    }
+    for (my $i = 0; $i < Stash::circuit_nfds(); $i++) {
+        my ($fd, $rw) = Stash::circuit_fd_at($i);
+        next if !defined $fd || !$rw;
+        watch_circ_fd($fd);
+    }
+}
+
+sub circuit_ctrl {
+    my ($payload, $fd) = @_;
+    if ($payload =~ /\ALINK\0disk\0(\d+)\z/) {
+        if (defined $fd && $fd >= 0) {
+            if (Stash::circuit_link("disk", $1 + 0, $fd) != 0) {
+                print STDERR "net: circuit link $1 failed\n";
+                POSIX::close($fd);
+            }
+            maybe_listen();
+        }
+        return;
+    }
+    POSIX::close($fd) if defined $fd && $fd >= 0;
+    if ($payload =~ /\AON\0([0-9a-f]{16})\0(\d+)/) {
+        my ($cid, $reqno) = ($1, $2);
+        my $pend = delete $circ_wait{"$cid\0$reqno"} or return;
+        my $sock = $pend->{sock};
+        my $id;
+        if (($pend->{op} // "") eq "GET") {
+            $id = Stash::circuit_start_get(fileno($sock), $pend->{bucket},
+                $pend->{key}, $pend->{headers}{range} // "");
+        } else {
+            my ($size, $chunked, $known) = put_framing($pend);
+            $id = Stash::circuit_start_put(fileno($sock), $pend->{bucket},
+                $pend->{key}, $size, $chunked, $known,
+                $pend->{headers}{"x-amz-content-sha256"} // "",
+                $pend->{headers}{"x-amz-trailer"} // "");
+        }
+        if (!defined $id || $id < 0) {
+            send_error($sock, 503, "Service Unavailable");
+            finish_client($pend->{sel}, $sock);
+            my $ci = $conn_info{fileno($sock)} // {};
+            $IB->send(Stash::MSG_CIRCUIT,
+                join("\0", "OFF", $ci->{id} // "", $ci->{n} // 0), -1);
+            return;
+        }
+        my $ci = $conn_info{fileno($sock)} // {};
+        $circ_live{$id} = {
+            sock => $sock, ci => $ci, t0 => Time::HiRes::time(),
+            method => $pend->{op}, bucket => $pend->{bucket},
+            key => $pend->{key}, cid => $cid, reqno => $reqno,
+        };
+        circuit_service();
+    } elsif ($payload =~ /\ANO\0([0-9a-f]{16})\0(\d+)/) {
+        my $pend = delete $circ_wait{"$1\0$2"} or return;
+        send_error($pend->{sock}, 503, "Service Unavailable");
+        finish_client($pend->{sel}, $pend->{sock});
+    }
+}
+
 sub handoff {
     my ($pend) = @_;
     my $sock = $pend->{sock};
     my $headers = $pend->{headers};
+    if (want_circuit($pend)) {
+        circuit_go($pend);
+        return;
+    }
     # Do not invite a body we will refuse (signed aws-chunked streaming).
     if (($pend->{op} // "") eq "PUT" &&
         !(($headers->{"x-stash-stream-signed"} // "") eq "1") &&

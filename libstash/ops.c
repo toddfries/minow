@@ -1576,3 +1576,168 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
     }
     return STASH_OK;
 }
+
+/* Circuit PUT temp: <object>.tmp.cir.<decimal tag>. Any shuttle can
+ * pwrite it; the tag is the transfer id, not a pid. */
+static int
+cir_tag_ok(const char *tag)
+{
+    const unsigned char *p;
+
+    if (tag == NULL || tag[0] == '\0' || strlen(tag) > 16)
+        return 0;
+    for (p = (const unsigned char *)tag; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+    }
+    return 1;
+}
+
+static int
+cir_tmp_path(char *buf, size_t buflen, const char *bucket, const char *key,
+    const char *tag)
+{
+    char obj[1024];
+    int n;
+
+    if (!cir_tag_ok(tag))
+        return -1;
+    if (make_obj_path(obj, sizeof obj, bucket, key) != 0)
+        return -1;
+    n = snprintf(buf, buflen, "%s.tmp.cir.%s", obj, tag);
+    if (n < 0 || (size_t)n >= buflen)
+        return -1;
+    return 0;
+}
+
+int
+stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
+    const void *buf, size_t n, uint64_t offset)
+{
+    char tmp[1200];
+    char obj[1024];
+    int fd, rc = -1;
+
+    if (buf == NULL && n > 0)
+        return STASH_ERR_INVAL;
+    if (make_obj_path(obj, sizeof obj, bucket, key) != 0)
+        return STASH_ERR_INVAL;
+    if (mkdir_parents(obj) != 0)
+        return STASH_ERR_IO;
+    if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
+        return STASH_ERR_INVAL;
+    fd = open(tmp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return STASH_ERR_IO;
+    if (n == 0) {
+        close(fd);
+        return STASH_OK;
+    }
+    if (stash_pwrite_full(fd, buf, n, (off_t)offset) == 0)
+        rc = STASH_OK;
+    close(fd);
+    return rc == STASH_OK ? STASH_OK : STASH_ERR_IO;
+}
+
+int
+stash_circuit_abort(const char *bucket, const char *key, const char *tag)
+{
+    char tmp[1200];
+
+    if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
+        return STASH_ERR_INVAL;
+    if (unlink(tmp) != 0 && errno != ENOENT)
+        return STASH_ERR_IO;
+    return STASH_OK;
+}
+
+int
+stash_circuit_commit(const char *bucket, const char *key, const char *tag,
+    const struct stash_meta *meta)
+{
+    char obj[1024], tmp[1200], meta_path[1100], meta_tmp[1200];
+    int fd = -1, mfd = -1, n;
+
+    if (meta == NULL)
+        return STASH_ERR_INVAL;
+    if (make_obj_path(obj, sizeof obj, bucket, key) != 0)
+        return STASH_ERR_INVAL;
+    if (mkdir_parents(obj) != 0)
+        return STASH_ERR_IO;
+    if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
+        return STASH_ERR_INVAL;
+    n = snprintf(meta_path, sizeof meta_path, "%s.meta", obj);
+    if (n < 0 || (size_t)n >= sizeof meta_path)
+        return STASH_ERR_INVAL;
+    n = snprintf(meta_tmp, sizeof meta_tmp, "%s.meta.tmp.cir.%s", obj, tag);
+    if (n < 0 || (size_t)n >= sizeof meta_tmp)
+        return STASH_ERR_INVAL;
+
+    fd = open(tmp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return STASH_ERR_IO;
+    if (fs_fsync(fd, tmp) != 0) {
+        close(fd);
+        unlink(tmp);
+        return STASH_ERR_IO;
+    }
+    close(fd);
+    fd = -1;
+
+    mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (mfd < 0) {
+        unlink(tmp);
+        return STASH_ERR_IO;
+    }
+    if (stash_meta_write(mfd, key, meta) != 0 ||
+        fs_fsync(mfd, meta_tmp) != 0) {
+        close(mfd);
+        unlink(meta_tmp);
+        unlink(tmp);
+        return STASH_ERR_IO;
+    }
+    close(mfd);
+    mfd = -1;
+    if (fs_rename(tmp, obj) != 0) {
+        unlink(tmp);
+        unlink(meta_tmp);
+        return STASH_ERR_IO;
+    }
+    if (g_test_rename_delay_ms > 0)
+        usleep(g_test_rename_delay_ms * 1000);
+    if (fs_rename(meta_tmp, meta_path) != 0) {
+        unlink(obj);
+        unlink(meta_tmp);
+        return STASH_ERR_IO;
+    }
+    if (fs_dirsync(obj) != 0)
+        return STASH_ERR_IO;
+    if (mirror_pair(bucket, key, obj, meta_path) != 0)
+        return STASH_ERR_IO;
+    /* The HTTP line is written in net, after this process has already
+     * fsync'd, renamed, and dirsync'd both disks. Trace the reply here
+     * so the order is visible on the shuttle that did the durable work. */
+    stash_fs_trace("reply", "200", NULL);
+    return STASH_OK;
+}
+
+int
+stash_circuit_pread(const char *bucket, const char *key,
+    void *buf, size_t n, uint64_t offset)
+{
+    char obj[1024];
+    int fd, rc;
+
+    if (n == 0)
+        return STASH_OK;
+    if (buf == NULL)
+        return STASH_ERR_INVAL;
+    if (find_obj_path(obj, sizeof obj, bucket, key) != 0)
+        return STASH_ERR_NOTFOUND;
+    fd = open(obj, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return STASH_ERR_NOTFOUND;
+    rc = stash_pread_full(fd, buf, n, (off_t)offset);
+    close(fd);
+    return rc == 0 ? STASH_OK : STASH_ERR_IO;
+}

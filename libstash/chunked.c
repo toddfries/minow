@@ -95,6 +95,8 @@ br_fill(struct stash_body *b)
 		break;
 	}
 	if (n < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return -2;
 		stash_conn_broken_set();
 		return -1;
 	}
@@ -114,7 +116,7 @@ br_getc(struct stash_body *b, unsigned char *c)
 	int r = br_fill(b);
 
 	if (r <= 0)
-		return r;
+		return r;		/* 0 EOF, -1 error, -2 EAGAIN */
 	*c = b->buf[b->off++];
 	return 1;
 }
@@ -127,9 +129,15 @@ br_line(struct stash_body *b)
 	unsigned char c;
 	int r, cr = 0;
 
-	b->line_len = 0;
+	if (!b->line_partial)
+		b->line_len = 0;
+	b->line_partial = 0;
 	for (;;) {
 		r = br_getc(b, &c);
+		if (r == -2) {
+			b->line_partial = 1;
+			return STASH_ERR_AGAIN;
+		}
 		if (r <= 0)
 			return STASH_ERR_BADCHUNK;	/* truncated */
 		if (cr) {
@@ -206,12 +214,20 @@ stash_body_read(struct stash_body *b, void *dst, size_t want)
 	size_t n = 0;
 	int rc;
 
+	if (b->err == STASH_ERR_AGAIN)
+		b->err = STASH_OK;
 	while (n < want) {
 		switch (b->state) {
 		case 0: {
 			uint64_t sz;
 
 			rc = br_line(b);
+			if (rc == STASH_ERR_AGAIN) {
+				if (n > 0)
+					return (ssize_t)n;
+				b->err = STASH_ERR_AGAIN;
+				return -1;
+			}
 			if (rc != STASH_OK) {
 				b->err = rc;
 				return -1;
@@ -245,8 +261,15 @@ stash_body_read(struct stash_body *b, void *dst, size_t want)
 		}
 		case 1: {
 			size_t avail, take;
+			int filled = br_fill(b);
 
-			if (br_fill(b) <= 0) {
+			if (filled == -2) {
+				if (n > 0)
+					return (ssize_t)n;
+				b->err = STASH_ERR_AGAIN;
+				return -1;
+			}
+			if (filled <= 0) {
 				b->err = STASH_ERR_BADCHUNK;	/* truncated */
 				return -1;
 			}
@@ -267,18 +290,46 @@ stash_body_read(struct stash_body *b, void *dst, size_t want)
 		}
 		case 2: {
 			unsigned char c;
+			int g;
 
-			if (br_getc(b, &c) <= 0 || c != '\r' ||
-			    br_getc(b, &c) <= 0 || c != '\n') {
+			if (!b->saw_cr) {
+				g = br_getc(b, &c);
+				if (g == -2) {
+					if (n > 0)
+						return (ssize_t)n;
+					b->err = STASH_ERR_AGAIN;
+					return -1;
+				}
+				if (g <= 0 || c != '\r') {
+					b->err = STASH_ERR_BADCHUNK;
+					return -1;
+				}
+				b->saw_cr = 1;
+			}
+			g = br_getc(b, &c);
+			if (g == -2) {
+				if (n > 0)
+					return (ssize_t)n;
+				b->err = STASH_ERR_AGAIN;
+				return -1;
+			}
+			if (g <= 0 || c != '\n') {
 				b->err = STASH_ERR_BADCHUNK;
 				return -1;
 			}
+			b->saw_cr = 0;
 			b->state = 0;
 			break;
 		}
 		case 3: {
 			/* trailer lines until an empty line */
 			rc = br_line(b);
+			if (rc == STASH_ERR_AGAIN) {
+				if (n > 0)
+					return (ssize_t)n;
+				b->err = STASH_ERR_AGAIN;
+				return -1;
+			}
 			if (rc != STASH_OK) {
 				b->err = rc;
 				return -1;
@@ -306,9 +357,19 @@ stash_body_read(struct stash_body *b, void *dst, size_t want)
 				b->state = 6;
 				break;
 			}
-			if (br_fill(b) < 0) {
-				b->err = STASH_ERR_IO;
-				return -1;
+			{
+				int filled = br_fill(b);
+
+				if (filled == -2) {
+					if (n > 0)
+						return (ssize_t)n;
+					b->err = STASH_ERR_AGAIN;
+					return -1;
+				}
+				if (filled < 0) {
+					b->err = STASH_ERR_IO;
+					return -1;
+				}
 			}
 			if (b->eof) {
 				b->state = 6;

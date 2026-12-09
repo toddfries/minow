@@ -923,6 +923,142 @@ static XS(xs_resp_reset)
 	XSRETURN_EMPTY;
 }
 
+static XS(xs_circuit_link)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 3)
+		croak("Usage: Stash::circuit_link(station, index, fd)");
+	rc = stash_circuit_link(SvPV_nolen(ST(0)), (int)SvIV(ST(1)),
+	    (int)SvIV(ST(2)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_circuit_nlinks)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	XSRETURN_IV(stash_circuit_nlinks());
+}
+
+static XS(xs_circuit_shuttle_link)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: Stash::circuit_shuttle_link(fd)");
+	XSRETURN_IV(stash_circuit_shuttle_link((int)SvIV(ST(0))));
+}
+
+static XS(xs_circuit_shuttle_once)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	XSRETURN_IV(stash_circuit_shuttle_once());
+}
+
+static XS(xs_circuit_shuttle_queued)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	XSRETURN_IV(stash_circuit_shuttle_queued());
+}
+
+static XS(xs_circuit_start_put)
+{
+	dXSARGS;
+	int id;
+
+	if (items != 8)
+		croak("Usage: Stash::circuit_start_put(fd, bucket, key, size, "
+		    "chunked, len_known, payload_hash, trailer)");
+	id = stash_circuit_start_put((int)SvIV(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), SvOK(ST(3)) ? SvPV_nolen(ST(3)) : "0",
+	    SvTRUE(ST(4)), SvTRUE(ST(5)),
+	    SvOK(ST(6)) ? SvPV_nolen(ST(6)) : "",
+	    SvOK(ST(7)) ? SvPV_nolen(ST(7)) : "");
+	XSRETURN_IV(id);
+}
+
+static XS(xs_circuit_start_get)
+{
+	dXSARGS;
+	const char *range = "";
+	int id;
+
+	if (items < 3 || items > 4)
+		croak("Usage: Stash::circuit_start_get(fd, bucket, key[, range])");
+	if (items == 4 && SvOK(ST(3)))
+		range = SvPV_nolen(ST(3));
+	id = stash_circuit_start_get((int)SvIV(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), range);
+	XSRETURN_IV(id);
+}
+
+static XS(xs_circuit_pump)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	stash_circuit_pump();
+	XSRETURN_EMPTY;
+}
+
+static XS(xs_circuit_tick)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: Stash::circuit_tick(idle_s)");
+	stash_circuit_tick((int)SvIV(ST(0)));
+	XSRETURN_EMPTY;
+}
+
+static XS(xs_circuit_nfds)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	XSRETURN_IV(stash_circuit_nfds());
+}
+
+static XS(xs_circuit_fd_at)
+{
+	dXSARGS;
+	int rw = 0, fd;
+
+	if (items != 1)
+		croak("Usage: Stash::circuit_fd_at(i)");
+	fd = stash_circuit_fd_at((int)SvIV(ST(0)), &rw);
+	if (fd < 0)
+		XSRETURN_EMPTY;
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSViv(fd));
+	ST(1) = sv_2mortal(newSViv(rw));
+	XSRETURN(2);
+}
+
+static XS(xs_circuit_take)
+{
+	dXSARGS;
+	unsigned int id = 0;
+	int http = 0;
+	uint64_t bytes = 0;
+	char etag[40], crc[16];
+
+	PERL_UNUSED_VAR(items);
+	etag[0] = crc[0] = '\0';
+	if (!stash_circuit_take(&id, &http, &bytes, etag, sizeof etag,
+	    crc, sizeof crc))
+		XSRETURN_EMPTY;
+	EXTEND(SP, 5);
+	ST(0) = sv_2mortal(newSVuv(id));
+	ST(1) = sv_2mortal(newSViv(http));
+	ST(2) = sv_2mortal(newSVuv(bytes));
+	ST(3) = sv_2mortal(newSVpv(etag, 0));
+	ST(4) = sv_2mortal(newSVpv(crc, 0));
+	XSRETURN(5);
+}
+
 XS(boot_Stash)
 {
 	dXSARGS;
@@ -938,6 +1074,18 @@ XS(boot_Stash)
 	newXS("Stash::sock_timeouts", xs_sock_timeouts, __FILE__);
 	newXS("Stash::sock_buffers", xs_sock_buffers, __FILE__);
 	newXS("Stash::tcp_nodelay", xs_tcp_nodelay, __FILE__);
+	newXS("Stash::circuit_link", xs_circuit_link, __FILE__);
+	newXS("Stash::circuit_nlinks", xs_circuit_nlinks, __FILE__);
+	newXS("Stash::circuit_shuttle_link", xs_circuit_shuttle_link, __FILE__);
+	newXS("Stash::circuit_shuttle_once", xs_circuit_shuttle_once, __FILE__);
+	newXS("Stash::circuit_shuttle_queued", xs_circuit_shuttle_queued, __FILE__);
+	newXS("Stash::circuit_start_put", xs_circuit_start_put, __FILE__);
+	newXS("Stash::circuit_start_get", xs_circuit_start_get, __FILE__);
+	newXS("Stash::circuit_pump", xs_circuit_pump, __FILE__);
+	newXS("Stash::circuit_tick", xs_circuit_tick, __FILE__);
+	newXS("Stash::circuit_nfds", xs_circuit_nfds, __FILE__);
+	newXS("Stash::circuit_fd_at", xs_circuit_fd_at, __FILE__);
+	newXS("Stash::circuit_take", xs_circuit_take, __FILE__);
 	newXS("Stash::Imsg::get", xs_imsg_get, __FILE__);
 	newXS("Stash::Imsg::fd", xs_imsg_fd, __FILE__);
 	newXS("Stash::Imsg::DESTROY", xs_imsg_destroy, __FILE__);

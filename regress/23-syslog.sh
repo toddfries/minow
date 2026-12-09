@@ -49,6 +49,7 @@ FPID=""
 fail() {
     echo "FAIL: $1" >&2
     [ -f "$SINK" ] && { echo "---- sink ----" >&2; cat "$SINK" >&2; }
+    [ -n "${SINKFG:-}" ] && [ -f "$SINKFG" ] && { echo "---- foreground sink ----" >&2; cat "$SINKFG" >&2; }
     [ -f "$LOG" ] && { echo "---- foreground log ----" >&2; tail -30 "$LOG" >&2; }
     exit 1
 }
@@ -149,9 +150,12 @@ grep -q "objd: startup failed" "$WORK/front.out" || fail "front process: no star
 echo "ok: daemon startup failure: front process reports it (exit $rc)"
 
 # ---- foreground stays on stderr, sink untouched ----
-: > "$SINK"
+# A log child from the failed daemon above can still be scheduled to
+# write "log: started" into the old sink. Foreground uses its own file.
+SINKFG="$WORK/sink-fg"
+: > "$SINKFG"
 env OBJD_FOREGROUND=1 OBJD_STORAGE_WORKERS=1 OBJD_LISTEN="$HOST" \
-    OBJD_USER="$SVC_USER" OBJD_DATA_DIR="$WORK/data2" OBJD_SYSLOG_FILE="$SINK" \
+    OBJD_USER="$SVC_USER" OBJD_DATA_DIR="$WORK/data2" OBJD_SYSLOG_FILE="$SINKFG" \
     $OBJD >"$LOG" 2>&1 &
 FPID=$!
 i=0
@@ -168,7 +172,7 @@ for pat in "^objd .* starting$" "^log: started$" "^net: listening on $HOST$" \
     "^storage: [0-9a-f]*\.1 GET / 200 "; do
     grep -q "$pat" "$LOG" || fail "foreground stderr lacks $pat"
 done
-[ -s "$SINK" ] && fail "foreground objd wrote to the syslog sink"
+[ -s "$SINKFG" ] && fail "foreground objd wrote to the syslog sink"
 echo "ok: foreground: lines on stderr as before, nothing to syslog"
 stop_pid "$FPID"
 FPID=""

@@ -89,6 +89,7 @@ start_objd() {
     : > "$LOG"
     # shellcheck disable=SC2086
     env OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_STORAGE_WORKERS="$1" \
+        OBJD_SHUTTLES="${3:-2}" \
         STASH_TEST_RENAME_DELAY_MS="${2:-0}" \
         OBJD_IO_TIMEOUT=2 OBJD_RESTART_BASE=1 \
         OBJD_USER="${OBJD_USER:-$(id -un)}" OBJD_DATA_DIR="$DATA" \
@@ -202,20 +203,19 @@ done
 wait "$STALL_PID" 2>/dev/null || true
 stop_objd
 
-# ---- 2. control: one worker, the list waits for the client timeout ----
-start_objd 1
+# ---- 2. one storage worker: a stalled GET rides a shuttle, so the
+# list is not stuck. The GET itself ends when the client stops
+# accepting bytes for io_timeout (2s).
+start_objd 1 0 1
 stall_get /pool/big 20 "$WORK/stall2.out"
 set -- $(list_time /pool)
 [ "$1" = 200 ] || fail "list with 1 worker: $1"
-# The send timeout restarts while the kernel still takes bytes, so the
-# worker gives up a few seconds after the window closes, well before the
-# client wakes up (20 s).
-perl -e 'exit($ARGV[0] >= 1.0 && $ARGV[0] < 15 ? 0 : 1)' "$2" \
-    || fail "1 worker: list took $2 s; want >= 1 s (stuck behind the GET) and < 15 s (io timeout)"
-echo "ok: 1 worker: list waits $2 s behind the stalled GET, freed by the 2 s client timeout"
+perl -e 'exit($ARGV[0] < 1 ? 0 : 1)' "$2" \
+    || fail "1 worker: list took $2 s behind a shuttle GET; want < 1 s"
+echo "ok: 1 storage worker: list $2 s while a GET is stalled on a shuttle"
 wait "$STALL_PID" 2>/dev/null || true
-grep -q "^storage: [0-9a-f]*\.1 GET pool/big " "$LOG" \
-    || fail "no storage line for the timed-out GET"
+grep -q "^shuttle: [0-9a-f]*\.1 GET pool/big " "$LOG" \
+    || fail "no shuttle line for the timed-out GET"
 got=$(sed -n 's/^got //p' "$WORK/stall2.out")
 [ -n "$got" ] && [ "$got" -lt 67108864 ] \
     || fail "timed-out GET delivered '$got' bytes, want a short body"
@@ -226,8 +226,8 @@ ms=$(sed -n 's/^net: [0-9a-f]* close requests=1 ms=\([0-9]*\)$/\1/p' "$LOG" | he
     || fail "timed-out GET: net closed the connection after '$ms' ms, want it closed with the response"
 echo "ok: timed-out GET closed after $got of 67108864 bytes (connection ${ms} ms)"
 
-# ---- 3. the only worker dies mid-request ----
-stall_get /pool/big 3 "$WORK/stall3.out"
+# ---- 3. storage death is a 503 for listings; shuttle death closes the GET ----
+stall_get /pool/big 8 "$WORK/stall3.out"
 w=$(regress_child_of "$OBJD_PID" storage | head -1)
 [ -n "$w" ] || fail "no storage worker"
 kill -9 "$w"
@@ -237,15 +237,16 @@ code=$(curl_signed GET /pool "" -o /dev/null -w "%{http_code}") || true
 grep -q "objd: [0-9a-f]*\.[0-9a-zA-Z]* 503 no storage process" "$LOG" \
     || fail "no 503 log line"
 echo "ok: no storage worker: 503 (not a silent close)"
+s=$(regress_child_of "$OBJD_PID" shuttle | head -1)
+[ -n "$s" ] || fail "no shuttle"
+kill -9 "$s"
 wait "$STALL_PID" 2>/dev/null || true
 got=$(sed -n 's/^got //p' "$WORK/stall3.out")
 [ -n "$got" ] && [ "$got" -lt 67108864 ] \
-    || fail "GET on a killed worker got '$got' bytes, want a closed short body"
-grep -q "objd: [0-9a-f]*\.1 aborted: storage0 exited" "$LOG" \
-    || fail "no 'aborted' line for the killed worker's request"
+    || fail "GET on a killed shuttle got '$got' bytes, want a closed short body"
 grep -q "^net: [0-9a-f]* close requests=1 " "$LOG" \
     || fail "net did not close the aborted connection"
-echo "ok: worker killed mid-GET: client connection closed after $got bytes"
+echo "ok: shuttle killed mid-GET: client connection closed after $got bytes"
 i=0
 code=""
 while [ "$i" -lt 50 ]; do

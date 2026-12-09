@@ -30,6 +30,7 @@ test -f libstash/obj/libstash.a
 test -x net/obj/net
 test -x acl/obj/acl
 test -x storage/obj/storage
+test -x shuttle/obj/shuttle
 test -x log/obj/log
 test -x stashctl-dir/obj/stashctl
 

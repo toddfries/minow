@@ -64,6 +64,7 @@ struct stash_meta {
 #define STASH_ERR_BADCHUNK	(-9)	/* malformed, truncated, size mismatch */
 #define STASH_ERR_BADDIGEST	(-10)	/* checksum trailer does not match */
 #define STASH_ERR_NOTIMPL	(-11)	/* signed streaming, unknown checksum */
+#define STASH_ERR_AGAIN		(-12)	/* non-blocking reader would block */
 
 /* Streaming body reader: identity (Content-Length) or HTTP/1.1 chunked
  * (which is also the aws-chunked framing). */
@@ -86,6 +87,8 @@ struct stash_body {
 	size_t trailer_len;
 	const char *trailer_decl;	/* x-amz-trailer request header */
 	char ck_detail[64];		/* checksum algorithm text, for errors */
+	int line_partial;		/* br_line resumed after EAGAIN */
+	int saw_cr;			/* chunk CRLF saw the CR */
 };
 
 void stash_body_init(struct stash_body *b, int fd, int chunked);
@@ -266,6 +269,38 @@ int stash_multipart_abort(const char *bucket, const char *key,
 int stash_multipart_complete_fd(const char *bucket, const char *key,
                                 const char *upload_id, int fd, size_t xml_len,
                                 const char *payload_hash);
+
+/* Circuit disk ops. tag is a decimal transfer id. Any shuttle may run
+ * a chunk: the temp path is derived, not remembered. */
+int stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
+    const void *buf, size_t n, uint64_t offset);
+int stash_circuit_commit(const char *bucket, const char *key, const char *tag,
+    const struct stash_meta *meta);
+int stash_circuit_abort(const char *bucket, const char *key, const char *tag);
+int stash_circuit_pread(const char *bucket, const char *key,
+    void *buf, size_t n, uint64_t offset);
+
+/* Byte circuit between net and disk shuttles. Object bytes stay in
+ * this C path; Perl only sees ids and status. */
+int stash_circuit_link(const char *station, int index, int fd);
+int stash_circuit_nlinks(void);
+int stash_circuit_shuttle_link(int fd);
+int stash_circuit_shuttle_once(void);
+/* 1 when a disk shuttle still has frame bytes queued to net. */
+int stash_circuit_shuttle_queued(void);
+int stash_circuit_start_put(int fd, const char *bucket, const char *key,
+    const char *size_str, int chunked, int len_known,
+    const char *payload_hash, const char *trailer);
+int stash_circuit_start_get(int fd, const char *bucket, const char *key,
+    const char *range);
+void stash_circuit_pump(void);
+void stash_circuit_tick(int idle_s);
+int stash_circuit_nfds(void);
+/* *rw: 1 read, 2 write, 3 both. Returns the fd, or -1. */
+int stash_circuit_fd_at(int i, int *rw);
+/* 1 and fills the outs, 0 if nothing finished. */
+int stash_circuit_take(unsigned int *id, int *http, uint64_t *bytes,
+    char *etag, size_t etag_cap, char *crc, size_t crc_cap);
 
 /* Configuration */
 struct stash_config {

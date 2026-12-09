@@ -72,6 +72,9 @@ use constant {
                           # "conn_hex\0reqno\0keep" (keep 1: keep-alive)
     MSG_LOG        => 9,  # parent -> log (daemon mode): one stderr line
                           # from the parent or another child
+    MSG_CIRCUIT    => 10, # control for the shuttle circuit only.
+                          # "GO"/"ON"/"OFF"/"LINK"/"NO". Object bytes
+                          # ride the net<->shuttle socketpair, not this.
 };
 
 # Fixed 64-byte header at the front of every MSG_REQUEST (and, since the

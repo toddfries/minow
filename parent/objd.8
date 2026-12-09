@@ -177,10 +177,25 @@ delay.
 Default: 30
 .It Ev OBJD_STORAGE_WORKERS
 Number of storage worker processes, 1 to 64.
-Each worker holds one request until the client finishes, so 1 worker
-makes every other request wait behind a long download.
-Default: 4.  Do not raise this to stand in for a shuttle pool; eight
-slow downloads would still occupy eight workers.
+Listings, HEAD, DELETE, bucket calls, multipart part upload and
+multipart complete run here.
+PUT and GET of an object do not: those bytes ride the shuttle circuit.
+Default: 4.
+.It Ev OBJD_SHUTTLES
+Number of disk shuttles, 1 to 64. One pool for the machine.
+Each shuttle carries one chunk between
+.Nm net
+and the disk, then is free, so a slow client does not occupy it.
+The circuit is the station list
+.Dq net,disk :
+.Nm net
+keeps the client socket, a shuttle only reads or writes the disk.
+A later route can insert satellites
+.Pq Dq net,sat1,sat2,disk
+and the same frame is forwarded one hop at a time.
+On a spinning disk set this to 2 per data disk so the heads do not seek
+against each other.
+Default: 8.
 .Pp
 A client may GET one object in several ranges at once.  Those locks are
 shared, so they run together.

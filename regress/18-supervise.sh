@@ -174,7 +174,7 @@ mkdir -p "$WORK/data"
 # shellcheck disable=SC2086
 ${MINOW_WRAP:-} env OBJD_STORAGE_WORKERS=1 OBJD_FOREGROUND=1 OBJD_LISTEN="$HOST" OBJD_USER="$SVC_USER" \
     OBJD_DATA_DIR="$WORK/data" OBJD_CONF="$WORK/minow.conf" \
-    OBJD_RESTART_BASE=0.5 OBJD_RESTART_STABLE=1 \
+    OBJD_RESTART_BASE=0.5 OBJD_RESTART_STABLE=6 \
     $OBJD >"$LOG" 2>&1 &
 OBJD_PID=$!
 regress_track_pid $OBJD_PID
@@ -221,12 +221,16 @@ for role in net acl storage log; do
     wait_serving || fail "requests fail after $role restarted"
     [ "$(unsigned_code)" = "403" ] || fail "unsigned not 403 after $role restarted"
     echo "ok: kill -9 $role: pid $old -> $new, same title, requests work"
-    sleep 1.2     # longer than OBJD_RESTART_STABLE: the next kill starts fresh
+    sleep 1.2
 done
 kill -0 "$PARENT" 2>/dev/null || fail "parent died"
 
 # Crash loop: three kills in a row, each right after the child returned.
 # delays are 0.5, 1, 2 seconds; the third restart must wait for the 2.
+# STABLE is 6s. A new net is often older than 1s before its title is
+# visible (perl and libstash), so 1s reset the counter on the first
+# replacement. The net killed here has been up through the other
+# restarts, which is longer than 6s, so this loop starts at failure 1.
 prev=$(child_of "$PARENT" net)
 t3=""
 for n in 1 2 3; do
@@ -303,7 +307,7 @@ echo "ok: parent (hub) kill -9: all children exit"
 
 # ================= part 2: daemon mode =================
 parents() { pgrep -xf "objd: parent" 2>/dev/null | sort || true; }
-workers() { pgrep -xf "objd: (net|acl|storage|log)" 2>/dev/null | wc -l | tr -d ' '; }
+workers() { pgrep -xf "objd: (net|acl|storage|shuttle|log)" 2>/dev/null | wc -l | tr -d ' '; }
 
 # fails_to_start LABEL VAR=VALUE...: run the daemon with a broken setup
 fails_to_start() {

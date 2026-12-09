@@ -205,13 +205,13 @@ document that holds the design.
   reader release, writer release, scrub, sealed bucket; rollback via
   `stashctl unconvert`. Status: **DRAFT spec, awaiting Todd's review.**
   See [doc/SPEC-OBJECT-FORMAT.md](doc/SPEC-OBJECT-FORMAT.md).
-- **Streaming read, queue, write pipeline.** A pipeline that reads a
-  body, queues its chunks and writes them, instead of one serialized
-  read-then-write per request. Settled by Todd: the client gets 200
-  only after `fsync(file)` succeeds, followed by the rename and a
-  directory `fsync`. To start, chunks are copied between processes via
-  `imsg`. Custody across long delays (the Deimos case) is left for a
-  future design session. Status: **future work, not scheduled.**
+- **Streaming read, queue, write pipeline.** PUT and GET: net keeps
+  the client socket and disk shuttles move one chunk at a time on a
+  direct socketpair (the parent never sees the bytes). The frame's
+  route is `net,disk`; a later satellite is another station on that
+  route. 200 is still only after fsync, rename and directory fsync on
+  both mirror disks. Multipart part bodies still use a storage worker.
+  Custody across long delays is not built. Status: **PUT and GET built.**
 - **Parallel transfers and listings.** Remove the serialized storage
   bottleneck so that file transfers, directory listings and similar work
   run in parallel. For out-of-order multipart parts: a sparse file with
