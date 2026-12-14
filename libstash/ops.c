@@ -562,6 +562,32 @@ stash_disk(int i)
 }
 
 int
+stash_bucket_exists(const char *bucket)
+{
+    int nd = g_ndisks > 0 ? g_ndisks : 1;
+    int i, exists = 0;
+
+    if (!bucket_ok(bucket))
+        return STASH_ERR_INVAL;
+    for (i = 0; i < nd; i++) {
+        char path[1024];
+        struct stat st;
+        int n = snprintf(path, sizeof path, "%s/%s", disk_of(i), bucket);
+
+        if (n < 0 || (size_t)n >= sizeof path)
+            return STASH_ERR_INVAL;
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT)
+                continue;
+            return STASH_ERR_IO;
+        }
+        if (S_ISDIR(st.st_mode))
+            exists = 1;
+    }
+    return exists ? STASH_OK : STASH_ERR_NOTFOUND;
+}
+
+int
 stash_mkbucket(const char *bucket)
 {
     int i;
@@ -1001,6 +1027,85 @@ int stash_delete(const char *bucket, const char *key) {
             unlink(alt);
         }
     }
+    return STASH_OK;
+}
+
+/* Copy src onto dst. Bytes stay in this process. The stored etag is
+ * kept as-is, including a multipart "-N" etag, because that etag is not
+ * the MD5 of the concatenated object. */
+int
+stash_copy_object(const char *dst_bucket, const char *dst_key,
+    const char *src_bucket, const char *src_key, struct stash_meta *out)
+{
+    char src[1024], dst[1024], tmp[1200];
+    char meta_path[1100], meta_tmp[1200];
+    struct stash_meta m;
+    int mfd = -1, n;
+    int brc;
+
+    if (out == NULL)
+        return STASH_ERR_INVAL;
+    if (!bucket_ok(dst_bucket) || !key_writable(dst_key) ||
+        !bucket_ok(src_bucket) || !key_ok(src_key))
+        return STASH_ERR_INVAL;
+    if (strcmp(dst_bucket, src_bucket) == 0 && strcmp(dst_key, src_key) == 0)
+        return STASH_ERR_INVAL;
+    brc = stash_bucket_exists(dst_bucket);
+    if (brc != STASH_OK)
+        return brc;
+    memset(&m, 0, sizeof m);
+    if (stash_head(src_bucket, src_key, &m) != STASH_OK)
+        return STASH_ERR_NOTFOUND;
+    if (find_obj_path(src, sizeof src, src_bucket, src_key) != 0)
+        return STASH_ERR_NOTFOUND;
+    if (make_obj_path(dst, sizeof dst, dst_bucket, dst_key) != 0)
+        return STASH_ERR_INVAL;
+    if (mkdir_parents(dst) != 0)
+        return STASH_ERR_IO;
+    tmp[0] = '\0';
+    if (copy_to_tmp(src, dst, tmp, sizeof tmp) != 0)
+        return STASH_ERR_IO;
+    n = snprintf(meta_path, sizeof meta_path, "%s.meta", dst);
+    if (n < 0 || (size_t)n >= sizeof meta_path) {
+        unlink(tmp);
+        return STASH_ERR_INVAL;
+    }
+    n = snprintf(meta_tmp, sizeof meta_tmp, "%s.meta.tmp.%d.%u", dst,
+        (int)getpid(), g_copy_seq++);
+    if (n < 0 || (size_t)n >= sizeof meta_tmp) {
+        unlink(tmp);
+        return STASH_ERR_INVAL;
+    }
+    m.mtime = (uint64_t)time(NULL);
+    mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (mfd < 0) {
+        unlink(tmp);
+        return STASH_ERR_IO;
+    }
+    if (stash_meta_write(mfd, dst_key, &m) != 0 ||
+        fs_fsync(mfd, meta_tmp) != 0) {
+        close(mfd);
+        unlink(meta_tmp);
+        unlink(tmp);
+        return STASH_ERR_IO;
+    }
+    close(mfd);
+    mfd = -1;
+    if (fs_rename(tmp, dst) != 0) {
+        unlink(tmp);
+        unlink(meta_tmp);
+        return STASH_ERR_IO;
+    }
+    if (fs_rename(meta_tmp, meta_path) != 0) {
+        unlink(dst);
+        unlink(meta_tmp);
+        return STASH_ERR_IO;
+    }
+    if (fs_dirsync(dst) != 0)
+        return STASH_ERR_IO;
+    if (mirror_pair(dst_bucket, dst_key, dst, meta_path) != 0)
+        return STASH_ERR_IO;
+    *out = m;
     return STASH_OK;
 }
 

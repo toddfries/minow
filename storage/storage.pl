@@ -36,6 +36,8 @@ Stash::set_title("objd", "storage");
 use ObjdPriv;
 use POSIX qw(setuid setgid getpwnam strftime);
 use Time::HiRes ();
+use Digest::MD5 qw(md5);
+use MIME::Base64 qw(decode_base64);
 
 $| = 1;
 $SIG{PIPE} = "IGNORE";
@@ -48,6 +50,7 @@ binmode(STDOUT, ":unix");
 use constant {
     STASH_OK => 0,
     STASH_ERR_INVAL => -1,
+    STASH_ERR_IO => -2,
     STASH_ERR_SIGV4 => -4,
     STASH_ERR_NOTFOUND => -6,
     STASH_ERR_EXISTS => -7,
@@ -124,7 +127,9 @@ while (1) {
     # Log the HTTP method, not the internal op name (LISTBUCKETS is GET /).
     my %verb = (LISTBUCKETS => "GET", LIST => "GET", MKBUCKET => "PUT",
         RMBUCKET => "DELETE", MPU_INIT => "POST", MPU_PART => "PUT",
-        MPU_COMPLETE => "POST", MPU_ABORT => "DELETE");
+        MPU_COMPLETE => "POST", MPU_ABORT => "DELETE",
+        HEADBUCKET => "HEAD", GETLOCATION => "GET",
+        DELETEOBJECTS => "POST", COPY => "PUT");
     my $log_method = $verb{$method // ""} // $method;
     serve($req, $cfd);
     POSIX::close($cfd);
@@ -133,7 +138,8 @@ while (1) {
     # unread: not after a failed client read or write, not when no
     # response was written, and not after an error on a request with a
     # body (the rest of the body may still be on the wire).
-    my $has_body = ($method // "") =~ /\A(?:PUT|MPU_PART|MPU_COMPLETE)\z/;
+    my $has_body = ($method // "") =~
+        /\A(?:PUT|MPU_PART|MPU_COMPLETE|DELETEOBJECTS|COPY)\z/;
     my $keep = !$close_after && !$broken && $status
         && !($has_body && $status >= 400)
         && !Stash::conn_is_close();
@@ -197,6 +203,14 @@ sub serve {
         do_rmbucket($cfd, $bucket);
     } elsif ($method eq "LISTBUCKETS") {
         do_list_buckets($cfd);
+    } elsif ($method eq "HEADBUCKET") {
+        do_head_bucket($cfd, $bucket);
+    } elsif ($method eq "GETLOCATION") {
+        do_get_location($cfd, $bucket);
+    } elsif ($method eq "DELETEOBJECTS") {
+        do_delete_objects($cfd, $bucket, $clen, \%headers);
+    } elsif ($method eq "COPY") {
+        do_copy($cfd, $bucket, $key, $clen, \%headers);
     } elsif ($method eq "LIST") {
         my $max = $headers{"x-stash-max-keys"};
         $max = 1000 if !defined $max || $max !~ /^\d+$/;
@@ -540,6 +554,272 @@ sub do_mpu_abort {
     my $id = $headers->{"x-stash-upload-id"} // "";
     Stash::mpu_abort($bucket, $key, $id);
     Stash::http_simple($cfd, 204, "No Content", "", "");
+}
+
+# HeadBucket. 200 with x-amz-bucket-region, 404 with no body.
+# The region header is the S3 default. A configured location is later.
+sub do_head_bucket {
+    my ($cfd, $bucket) = @_;
+    my $rc = Stash::bucket_exists($bucket);
+    if (defined $rc && $rc == STASH_OK) {
+        Stash::http_simple($cfd, 200, "OK",
+            "x-amz-bucket-region: us-east-1\r\n", "");
+    } elsif (defined $rc && $rc == STASH_ERR_NOTFOUND) {
+        Stash::http_simple($cfd, 404, "Not Found",
+            "x-amz-error-code: NoSuchBucket\r\n"
+            . "x-amz-bucket-region: us-east-1\r\n", "");
+    } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } else {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    }
+}
+
+# GetBucketLocation. An empty LocationConstraint is how S3 spells
+# us-east-1. A configured location string can replace this later.
+sub do_get_location {
+    my ($cfd, $bucket) = @_;
+    my $rc = Stash::bucket_exists($bucket);
+    if (defined $rc && $rc == STASH_OK) {
+        my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            . "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            . "</LocationConstraint>\n";
+        Stash::http_simple($cfd, 200, "OK",
+            "Content-Type: application/xml\r\n", $xml);
+    } elsif (defined $rc && $rc == STASH_ERR_NOTFOUND) {
+        send_s3_error($cfd, 404, "Not Found", "NoSuchBucket",
+            "The specified bucket does not exist", $bucket);
+    } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+    } else {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+    }
+}
+
+sub read_exact {
+    my ($cfd, $n) = @_;
+    return "" if $n == 0;
+    open(my $fh, "<&", $cfd) or return undef;
+    binmode $fh;
+    my $body = "";
+    while (length($body) < $n) {
+        my $got = sysread($fh, my $buf, $n - length($body));
+        if (!defined $got) {
+            next if $!{EINTR};
+            close $fh;
+            return undef;
+        }
+        if ($got == 0) {
+            close $fh;
+            return undef;
+        }
+        $body .= $buf;
+    }
+    close $fh;
+    return $body;
+}
+
+sub xml_unescape {
+    my ($s) = @_;
+    $s =~ s/&#x([0-9A-Fa-f]+);/chr(hex($1))/ge;
+    $s =~ s/&#([0-9]+);/chr($1)/ge;
+    $s =~ s/&lt;/</g;
+    $s =~ s/&gt;/>/g;
+    $s =~ s/&quot;/"/g;
+    $s =~ s/&apos;/'/g;
+    $s =~ s/&amp;/&/g;
+    return $s;
+}
+
+# One path of components, no "." or "..". Matches the C key check closely
+# enough to refuse a name DeleteObjects must not report as deleted.
+sub key_name_ok {
+    my ($k) = @_;
+    return 0 if !defined $k || $k eq "" || length($k) >= 1024;
+    return 0 if $k =~ m{\A/} || $k =~ m{/\z} || $k =~ /\0/;
+    for my $c (split /\//, $k, -1) {
+        return 0 if $c eq "" || $c eq "." || $c eq "..";
+        return 0 if $c =~ /[\x00-\x1f\x7f\\]/;
+    }
+    return 1;
+}
+
+# POST /bucket?delete. Missing keys are Deleted, not errors. Quiet omits
+# the Deleted entries. Content-MD5 is required, as S3 requires it.
+sub do_delete_objects {
+    my ($cfd, $bucket, $clen, $headers) = @_;
+    my $rc = Stash::bucket_exists($bucket);
+    if (!defined $rc || $rc == STASH_ERR_IO) {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    if ($rc == STASH_ERR_INVAL) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        return;
+    }
+    if ($rc == STASH_ERR_NOTFOUND) {
+        send_s3_error($cfd, 404, "Not Found", "NoSuchBucket",
+            "The specified bucket does not exist", $bucket);
+        return;
+    }
+    if (!defined $clen || $clen !~ /^\d+$/ || $clen > 1048576) {
+        send_s3_error($cfd, 400, "Bad Request", "MalformedXML",
+            "The XML you provided was not well-formed or did not validate against our published schema",
+            $bucket);
+        return;
+    }
+    my $md5h = $headers->{"content-md5"} // "";
+    $md5h =~ s/\s+//g;
+    if ($md5h eq "") {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+            "Missing required header for this request: Content-MD5", $bucket);
+        return;
+    }
+    my $body = read_exact($cfd, $clen + 0);
+    if (!defined $body) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        return;
+    }
+    my $raw;
+    if ($md5h =~ m{\A[A-Za-z0-9+/]{22}==\z}) {
+        $raw = decode_base64($md5h);
+    }
+    if (!defined $raw || length($raw) != 16 || $raw ne md5($body)) {
+        send_s3_error($cfd, 400, "Bad Request", "BadDigest",
+            "The Content-MD5 you specified was invalid", $bucket);
+        return;
+    }
+    if ($body !~ /<Delete\b/i) {
+        send_s3_error($cfd, 400, "Bad Request", "MalformedXML",
+            "The XML you provided was not well-formed or did not validate against our published schema",
+            $bucket);
+        return;
+    }
+    my $quiet = $body =~ /<Quiet>\s*true\s*<\/Quiet>/i ? 1 : 0;
+    my @keys;
+    while ($body =~ /<Object\b[^>]*>(.*?)<\/Object>/sg) {
+        my $obj = $1;
+        if ($obj !~ /<Key>(.*?)<\/Key>/s) {
+            send_s3_error($cfd, 400, "Bad Request", "MalformedXML",
+                "The XML you provided was not well-formed or did not validate against our published schema",
+                $bucket);
+            return;
+        }
+        push @keys, xml_unescape($1);
+    }
+    if (@keys > 1000) {
+        send_s3_error($cfd, 400, "Bad Request", "MalformedXML",
+            "The maximum number of keys per request is 1000", $bucket);
+        return;
+    }
+    my @deleted;
+    my @errors;
+    for my $key (@keys) {
+        if (!key_name_ok($key)) {
+            push @errors, [ $key, "InvalidArgument", "Invalid key" ];
+            next;
+        }
+        my $drc = Stash::delete_obj($bucket, $key);
+        if (!defined $drc || ($drc != STASH_OK && $drc != STASH_ERR_NOTFOUND)) {
+            push @errors, [ $key, "InternalError", "We encountered an internal error. Please try again." ];
+            next;
+        }
+        push @deleted, $key;
+    }
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n";
+    if (!$quiet) {
+        for my $key (@deleted) {
+            $xml .= "  <Deleted><Key>" . xml_escape($key) . "</Key></Deleted>\n";
+        }
+    }
+    for my $e (@errors) {
+        $xml .= "  <Error><Key>" . xml_escape($e->[0]) . "</Key>"
+            . "<Code>$e->[1]</Code><Message>" . xml_escape($e->[2])
+            . "</Message></Error>\n";
+    }
+    $xml .= "</DeleteResult>\n";
+    Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
+}
+
+# PUT with x-amz-copy-source. Bytes are copied in libstash. REPLACE onto
+# the same key is refused until object headers are stored; a different
+# key is copied either way, because there are no headers to replace yet.
+sub do_copy {
+    my ($cfd, $bucket, $key, $clen, $headers) = @_;
+    my $sb = $headers->{"x-stash-copy-bucket"} // "";
+    my $sk = $headers->{"x-stash-copy-key"} // "";
+    my $dir = lc($headers->{"x-amz-metadata-directive"} // "COPY");
+    if ($sb eq "" || $sk eq "") {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        return;
+    }
+    if (($clen // "0") ne "0") {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+            "A copy request must not include a body", $bucket);
+        return;
+    }
+    if ($dir ne "copy" && $dir ne "replace") {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidArgument",
+            "Invalid x-amz-metadata-directive", $bucket);
+        return;
+    }
+    if ($sb eq $bucket && $sk eq $key) {
+        if ($dir eq "replace") {
+            send_s3_error($cfd, 400, "Bad Request", "NotImplemented",
+                "Replacing object metadata is not implemented", $bucket);
+        } else {
+            send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+                "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata",
+                $bucket);
+        }
+        return;
+    }
+    my $brc = Stash::bucket_exists($bucket);
+    if (!defined $brc || $brc == STASH_ERR_IO) {
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    if ($brc == STASH_ERR_NOTFOUND) {
+        send_s3_error($cfd, 404, "Not Found", "NoSuchBucket",
+            "The specified bucket does not exist", $bucket);
+        return;
+    }
+    if ($sb ne $bucket) {
+        my $srcb = Stash::bucket_exists($sb);
+        if (defined $srcb && $srcb == STASH_ERR_NOTFOUND) {
+            send_s3_error($cfd, 404, "Not Found", "NoSuchBucket",
+                "The specified bucket does not exist", $sb);
+            return;
+        }
+        if (!defined $srcb || $srcb != STASH_OK) {
+            Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+            return;
+        }
+    }
+    my ($rc, $etag, $mtime) = Stash::copy_object($bucket, $key, $sb, $sk);
+    if (!defined $rc || $rc == STASH_ERR_IO) {
+        print STDERR "storage: copy failed rc=" . ($rc // "undef") . "\n";
+        Stash::http_simple($cfd, 500, "Internal Server Error", "", "");
+        return;
+    }
+    if ($rc == STASH_ERR_NOTFOUND) {
+        send_s3_error($cfd, 404, "Not Found", "NoSuchKey",
+            "The specified key does not exist", $sb);
+        return;
+    }
+    if ($rc != STASH_OK) {
+        Stash::http_simple($cfd, 400, "Bad Request", "", "");
+        return;
+    }
+    my $ts = strftime("%Y-%m-%dT%H:%M:%S.000Z", gmtime($mtime || time()));
+    my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<CopyObjectResult>"
+        . "<LastModified>$ts</LastModified>"
+        . "<ETag>&quot;" . xml_escape($etag) . "&quot;</ETag>"
+        . "</CopyObjectResult>\n";
+    Stash::http_simple($cfd, 200, "OK",
+        "Content-Type: application/xml\r\n", $xml);
 }
 
 sub do_delete {

@@ -373,6 +373,10 @@ sub deny_to_net {
 #   Complete and Abort also take     u:bucket/uploadId exclusive
 #   every bucket request             b:bucket shared
 #   MKBUCKET, RMBUCKET               b:bucket exclusive
+#   DeleteObjects                    b:bucket exclusive (keys are in the
+#                                    body, so one lock covers the batch)
+#   HeadBucket, GetBucketLocation    b:bucket shared
+#   CopyObject                       dest key exclusive, source key shared
 #   ListBuckets                      none
 # A waiting request also blocks later requests that want its locks, so a
 # writer is not starved by a stream of readers and one key keeps its order.
@@ -460,8 +464,12 @@ sub request_locks {
     $bucket //= "";
     $key //= "";
     return [] if $method eq "LISTBUCKETS" || $bucket eq "";
-    if ($method eq "MKBUCKET" || $method eq "RMBUCKET") {
+    if ($method eq "MKBUCKET" || $method eq "RMBUCKET" ||
+        $method eq "DELETEOBJECTS") {
         return [["b:$bucket", 1]];
+    }
+    if ($method eq "HEADBUCKET" || $method eq "GETLOCATION") {
+        return [["b:$bucket", 0]];
     }
     my @l = (["b:$bucket", 0]);
     my ($upload) = map { /\Ax-stash-upload-id=(.*)\z/s ? $1 : () } @hdr;
@@ -473,6 +481,15 @@ sub request_locks {
         push @l, ["k:$bucket/$key", 0];
     } elsif ($method eq "PUT" || $method eq "DELETE") {
         push @l, ["k:$bucket/$key", 1];
+    } elsif ($method eq "COPY") {
+        my ($sb) = map { /\Ax-stash-copy-bucket=(.*)\z/s ? $1 : () } @hdr;
+        my ($sk) = map { /\Ax-stash-copy-key=(.*)\z/s ? $1 : () } @hdr;
+        $sb //= "";
+        $sk //= "";
+        push @l, ["k:$bucket/$key", 1];
+        push @l, ["b:$sb", 0] if $sb ne "" && $sb ne $bucket;
+        push @l, ["k:$sb/$sk", 0]
+            if $sk ne "" && !($sb eq $bucket && $sk eq $key);
     }
     # LIST and MPU_INIT: the bucket lock only.
     return \@l;
@@ -652,6 +669,8 @@ sub route_message {
             $method eq "HEAD" || $method eq "DELETE" || $method eq "LIST" ||
             $method eq "MKBUCKET" || $method eq "RMBUCKET" ||
             $method eq "LISTBUCKETS" ||
+            $method eq "HEADBUCKET" || $method eq "GETLOCATION" ||
+            $method eq "DELETEOBJECTS" || $method eq "COPY" ||
             $method eq "MPU_INIT" ||
             $method eq "MPU_PART" || $method eq "MPU_COMPLETE" ||
             $method eq "MPU_ABORT")) {

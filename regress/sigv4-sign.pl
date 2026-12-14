@@ -103,12 +103,32 @@ if (defined $bodyfile && $bodyfile ne "" && $bodyfile ne "-") {
     close $fh;
 }
 my $hash = sha256_hex($body);
-my $signed = "host;x-amz-content-sha256;x-amz-date";
+# SIGN_HEADERS is extra signed headers, one "name:value" per line.
+# Names are lowercased and the signed list is sorted, so the default
+# set stays host;x-amz-content-sha256;x-amz-date when this is unset.
+my %hdr = (
+    host => $host,
+    "x-amz-content-sha256" => $hash,
+    "x-amz-date" => $date,
+);
+if (defined $ENV{SIGN_HEADERS} && $ENV{SIGN_HEADERS} ne "") {
+    for my $line (split /\n/, $ENV{SIGN_HEADERS}) {
+        next if $line eq "";
+        my ($n, $v) = split /:/, $line, 2;
+        die "bad SIGN_HEADERS line\n" if !defined $n || !defined $v;
+        $n =~ s/\A\s+|\s+\z//g;
+        $v =~ s/\A\s+|\s+\z//g;
+        $hdr{lc $n} = $v;
+    }
+}
+my $signed = join ";", sort keys %hdr;
+my $canon_hdr = "";
+for my $n (sort keys %hdr) {
+    $canon_hdr .= "$n:$hdr{$n}\n";
+}
 my $query = $ENV{SIGN_QUERY} // "";
 my $canon = "$method\n$path\n$query\n" .
-    "host:$host\n" .
-    "x-amz-content-sha256:$hash\n" .
-    "x-amz-date:$date\n" .
+    $canon_hdr .
     "\n$signed\n$hash";
 my $sig = sign_canonical($date, $canon, $SECRET);
 my $cred_date = substr($date, 0, 8);

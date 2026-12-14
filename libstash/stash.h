@@ -229,6 +229,14 @@ int stash_put_body(const char *bucket, const char *key, int fd,
                    struct stash_body *body, char *crc_b64, size_t crc_b64_cap);
 int stash_mkbucket(const char *bucket);
 int stash_rmbucket(const char *bucket);
+/* STASH_OK if the bucket directory is on any data disk. */
+int stash_bucket_exists(const char *bucket);
+/* Copy object bytes and the stored meta (etag, checksums, size) onto
+ * dst. New mtime. Same durability as PUT: fsync, rename, directory
+ * fsync, mirror. STASH_ERR_INVAL if dst is src. STASH_ERR_NOTFOUND if
+ * the source object is gone. The caller checks that both buckets exist. */
+int stash_copy_object(const char *dst_bucket, const char *dst_key,
+    const char *src_bucket, const char *src_key, struct stash_meta *out);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,
                     int fsync_data);
 const char *stash_data_dir(void);

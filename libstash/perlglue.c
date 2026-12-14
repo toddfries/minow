@@ -611,6 +611,54 @@ static XS(xs_delete)
 	XSRETURN_IV(rc);
 }
 
+static void
+etag_text(const struct stash_meta *meta, char *hex, size_t hexcap)
+{
+	size_t hl;
+
+	hex[0] = '\0';
+	if (meta->etag_len == 16) {
+		hex16(meta->etag, hex);
+	} else if (meta->etag_len == 18 && hexcap > 40) {
+		hex16(meta->etag, hex);
+		hl = strlen(hex);
+		snprintf(hex + hl, hexcap - hl, "-%u",
+		    (unsigned)meta->etag[16] | ((unsigned)meta->etag[17] << 8));
+	}
+}
+
+static XS(xs_bucket_exists)
+{
+	dXSARGS;
+
+	if (items != 1)
+		croak("Usage: Stash::bucket_exists(bucket)");
+	XSRETURN_IV(stash_bucket_exists(SvPV_nolen(ST(0))));
+}
+
+static XS(xs_copy_object)
+{
+	dXSARGS;
+	struct stash_meta meta;
+	char hex[48];
+	int rc;
+
+	if (items != 4)
+		croak("Usage: Stash::copy_object(dst_bucket, dst_key, "
+		    "src_bucket, src_key)");
+	memset(&meta, 0, sizeof meta);
+	rc = stash_copy_object(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), SvPV_nolen(ST(3)), &meta);
+	hex[0] = '\0';
+	if (rc == STASH_OK)
+		etag_text(&meta, hex, sizeof hex);
+	EXTEND(SP, 3);
+	ST(0) = sv_2mortal(newSViv(rc));
+	ST(1) = sv_2mortal(newSVpv(hex, 0));
+	ST(2) = sv_2mortal(newSVuv(rc == STASH_OK ? (UV)meta.mtime : 0));
+	XSRETURN(3);
+}
+
 static XS(xs_http_header)
 {
 	dXSARGS;
@@ -1095,6 +1143,8 @@ XS(boot_Stash)
 	newXS("Stash::head", xs_head, __FILE__);
 	newXS("Stash::get_sendfile", xs_get, __FILE__);
 	newXS("Stash::delete_obj", xs_delete, __FILE__);
+	newXS("Stash::bucket_exists", xs_bucket_exists, __FILE__);
+	newXS("Stash::copy_object", xs_copy_object, __FILE__);
 	newXS("Stash::http_header", xs_http_header, __FILE__);
 	newXS("Stash::http_open", xs_http_open, __FILE__);
 	newXS("Stash::http_simple", xs_http_simple, __FILE__);

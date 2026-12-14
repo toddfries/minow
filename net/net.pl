@@ -465,6 +465,12 @@ sub handle_request {
     if ($path eq "/") {
         # Only GET / gets here; it is authenticated like every other op.
         $op = "LISTBUCKETS";
+    } elsif ($key eq "" && $method eq "HEAD") {
+        $op = "HEADBUCKET";
+    } elsif ($key eq "" && $method eq "GET" && query_has($query, "location")) {
+        $op = "GETLOCATION";
+    } elsif ($key eq "" && $method eq "POST" && query_has($query, "delete")) {
+        $op = "DELETEOBJECTS";
     } elsif (query_has($query, "uploads") && $method eq "POST") {
         $op = "MPU_INIT";
     } elsif ($upload_id ne "" && $part_number ne "" && $method eq "PUT") {
@@ -506,6 +512,33 @@ sub handle_request {
             return;
         }
     }
+    if ($op eq "PUT" && ($headers->{"x-amz-copy-source"} // "") ne "") {
+        my ($sb, $sk) = copy_source_parts($headers->{"x-amz-copy-source"});
+        my %signed = map { $_ => 1 } signed_header_names(
+            $headers->{authorization});
+        if (!defined $sb) {
+            send_error($sock, 400, "Bad Request");
+            finish_client($sel, $sock);
+            return;
+        }
+        # The header chooses the object. An unsigned one would let a
+        # signed empty PUT become a copy.
+        if (!$signed{"x-amz-copy-source"} ||
+            (($headers->{"x-amz-metadata-directive"} // "") ne "" &&
+             !$signed{"x-amz-metadata-directive"})) {
+            send_error($sock, 403, "Forbidden");
+            finish_client($sel, $sock);
+            return;
+        }
+        $headers->{"x-stash-copy-bucket"} = $sb;
+        $headers->{"x-stash-copy-key"} = $sk;
+        $op = "COPY";
+        if ($chunked) {
+            send_error($sock, 400, "Bad Request");
+            finish_client($sel, $sock);
+            return;
+        }
+    }
     if (defined $headers->{"content-length"}) {
         if ($headers->{"content-length"} !~ /^\d+$/) {
             send_error($sock, 400, "Bad Request");
@@ -513,7 +546,7 @@ sub handle_request {
             return;
         }
         $clen = $headers->{"content-length"};
-    } elsif ($method eq "PUT" && !$chunked) {
+    } elsif ($method eq "PUT" && $op ne "COPY" && !$chunked) {
         send_error($sock, 411, "Length Required");
         finish_client($sel, $sock);
         return;
@@ -792,7 +825,7 @@ sub handoff {
         return;
     }
     # Do not invite a body we will refuse (signed aws-chunked streaming).
-    if (($pend->{op} // "") eq "PUT" &&
+    if (($pend->{op} // "") =~ /\A(?:PUT|DELETEOBJECTS|MPU_COMPLETE)\z/ &&
         !(($headers->{"x-stash-stream-signed"} // "") eq "1") &&
         ($headers->{expect} // "") =~ /100-continue/i) {
         write_all($sock, "HTTP/1.1 100 Continue\r\n\r\n");
@@ -843,6 +876,27 @@ sub parse_request {
         }
     }
     return ($method, $target, \%headers);
+}
+
+# x-amz-copy-source is "/bucket/key", optionally URL-encoded, with an
+# optional ?versionId= that this daemon ignores (one version per key).
+sub copy_source_parts {
+    my ($raw) = @_;
+    $raw //= "";
+    $raw =~ s/\A\s+//;
+    $raw =~ s/\s+\z//;
+    $raw =~ s/\?.*\z//;
+    $raw =~ s{\A/+}{};
+    $raw = url_decode($raw);
+    return () if $raw eq "" || $raw =~ /\0/;
+    return () unless $raw =~ m{\A([^/]+)/(.+)\z}s;
+    return ($1, $2);
+}
+
+sub signed_header_names {
+    my ($auth) = @_;
+    return () if !defined $auth || $auth !~ /SignedHeaders=([^,\s]+)/i;
+    return map { lc $_ } split /;/, $1;
 }
 
 sub query_has {

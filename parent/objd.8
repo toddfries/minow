@@ -178,7 +178,10 @@ Default: 30
 .It Ev OBJD_STORAGE_WORKERS
 Number of storage worker processes, 1 to 64.
 Listings, HEAD, DELETE, bucket calls, multipart part upload and
-multipart complete run here.
+multipart complete run here, as do HeadBucket, GetBucketLocation,
+DeleteObjects and CopyObject.
+GetBucketLocation sends an empty constraint, which clients read as
+us-east-1, until a location is configured.
 PUT and GET of an object do not: those bytes ride the shuttle circuit.
 Default: 4.
 .It Ev OBJD_SHUTTLES
