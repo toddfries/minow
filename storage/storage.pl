@@ -86,7 +86,9 @@ for my $d (split /:/, $data_dir) {
     Stash::unveil($d, "rwc") == 0 or die "storage: unveil $d: $!";
 }
 Stash::unveil() == 0 or die "storage: unveil lock: $!";
-Stash::pledge("stdio rpath wpath cpath inet recvfd") == 0
+# flock: SQLite takes its database lock with fcntl. Without this
+# promise that call aborts the process.
+Stash::pledge("stdio rpath wpath cpath flock inet recvfd") == 0
     or die "storage: pledge: $!";
 $IB->send(Stash::MSG_ACK, "R\0storage") == 1 or die "storage: ready: $!\n";
 
@@ -327,7 +329,7 @@ sub do_put {
 
 sub do_get {
     my ($cfd, $bucket, $key, $headers) = @_;
-    my ($size, $mtime, $etag) = Stash::head($bucket, $key);
+    my ($size, $mtime, $etag, $uhdr) = Stash::head($bucket, $key);
     if (!defined $size) {
         Stash::http_simple($cfd, 404, "Not Found", "", "");
         return;
@@ -339,6 +341,7 @@ sub do_get {
     my $extra = "Accept-Ranges: bytes\r\n";
     $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
     $extra .= "Last-Modified: " . http_date($mtime) . "\r\n" if $mtime;
+    $extra .= $uhdr if defined $uhdr && $uhdr ne "";
 
     if (defined $headers->{range} && $headers->{range} ne "") {
         my $range = $headers->{range};
@@ -373,7 +376,7 @@ sub do_get {
 
 sub do_head {
     my ($cfd, $bucket, $key) = @_;
-    my ($size, $mtime, $etag) = Stash::head($bucket, $key);
+    my ($size, $mtime, $etag, $uhdr) = Stash::head($bucket, $key);
     if (!defined $size) {
         Stash::http_simple($cfd, 404, "Not Found", "", "");
         return;
@@ -381,7 +384,33 @@ sub do_head {
     my $extra = "Accept-Ranges: bytes\r\n";
     $extra .= "ETag: \"$etag\"\r\n" if defined $etag && length $etag;
     $extra .= "Last-Modified: " . http_date($mtime) . "\r\n" if $mtime;
+    $extra .= $uhdr if defined $uhdr && $uhdr ne "";
     Stash::http_header($cfd, 200, "OK", $size, $extra);
+}
+
+# Same cap as a circuit PUT. aws-chunked is a transfer coding.
+sub stored_user_headers {
+    my ($h) = @_;
+    my $ct = $h->{"content-type"} // "";
+    my $cd = $h->{"content-disposition"} // "";
+    my $cc = $h->{"cache-control"} // "";
+    my $ce = $h->{"content-encoding"} // "";
+    $ce = "" if lc($ce) eq "aws-chunked";
+    for my $s ($ct, $cd, $cc, $ce) {
+        return (0) if length($s) > 127 || $s =~ /[\r\n]/;
+    }
+    my @pairs;
+    for my $k (sort keys %$h) {
+        next unless $k =~ /\Ax-amz-meta-(.+)\z/;
+        my $name = $1;
+        my $val = $h->{$k} // "";
+        return (0) if $name eq "" || length($name) > 256 || $name =~ /[\r\n:]/;
+        return (0) if $val =~ /[\r\n]/;
+        push @pairs, $name, $val;
+    }
+    my ($rc, $blob) = Stash::pack_user_meta(@pairs);
+    return (0) if !defined $rc || $rc != 0;
+    return (1, $ct, $cd, $cc, $ce, defined $blob ? $blob : "");
 }
 
 sub http_date {
@@ -742,9 +771,9 @@ sub do_delete_objects {
     Stash::http_simple($cfd, 200, "OK", "Content-Type: application/xml\r\n", $xml);
 }
 
-# PUT with x-amz-copy-source. Bytes are copied in libstash. REPLACE onto
-# the same key is refused until object headers are stored; a different
-# key is copied either way, because there are no headers to replace yet.
+# PUT with x-amz-copy-source. Bytes are copied in libstash. COPY keeps
+# the stored headers. REPLACE stores the headers on this request, and
+# may name the same key.
 sub do_copy {
     my ($cfd, $bucket, $key, $clen, $headers) = @_;
     my $sb = $headers->{"x-stash-copy-bucket"} // "";
@@ -764,16 +793,21 @@ sub do_copy {
             "Invalid x-amz-metadata-directive", $bucket);
         return;
     }
-    if ($sb eq $bucket && $sk eq $key) {
-        if ($dir eq "replace") {
-            send_s3_error($cfd, 400, "Bad Request", "NotImplemented",
-                "Replacing object metadata is not implemented", $bucket);
-        } else {
-            send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
-                "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata",
-                $bucket);
-        }
+    my $replace = $dir eq "replace" ? 1 : 0;
+    if ($sb eq $bucket && $sk eq $key && !$replace) {
+        send_s3_error($cfd, 400, "Bad Request", "InvalidRequest",
+            "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata",
+            $bucket);
         return;
+    }
+    my @uh = (1, "", "", "", "", "");
+    if ($replace) {
+        @uh = stored_user_headers($headers);
+        if (!$uh[0]) {
+            send_s3_error($cfd, 400, "Bad Request", "InvalidArgument",
+                "User metadata is larger than the catalog allows", $bucket);
+            return;
+        }
     }
     my $brc = Stash::bucket_exists($bucket);
     if (!defined $brc || $brc == STASH_ERR_IO) {
@@ -797,7 +831,10 @@ sub do_copy {
             return;
         }
     }
-    my ($rc, $etag, $mtime) = Stash::copy_object($bucket, $key, $sb, $sk);
+    my ($rc, $etag, $mtime) = $replace
+        ? Stash::copy_object($bucket, $key, $sb, $sk, 1,
+            $uh[1], $uh[2], $uh[3], $uh[4], $uh[5])
+        : Stash::copy_object($bucket, $key, $sb, $sk);
     if (!defined $rc || $rc == STASH_ERR_IO) {
         print STDERR "storage: copy failed rc=" . ($rc // "undef") . "\n";
         Stash::http_simple($cfd, 500, "Internal Server Error", "", "");

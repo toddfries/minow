@@ -77,7 +77,7 @@ use warnings;
 # check.pl TRACE D0 D1 MIN_REPLIES
 my ($trace, $d0, $d1, $min) = @ARGV;
 open my $fh, "<", $trace or die "open $trace: $!\n";
-my (%synced, %pending, %renames, $bad, $replies, $puts);
+my (%synced, %pending, %renames, %catalogs, $bad, $replies, $puts);
 $bad = 0; $replies = 0; $puts = 0;
 sub dirof { my $p = shift; $p =~ s{/[^/]*\z}{}; $p }
 while (my $l = <$fh>) {
@@ -94,6 +94,8 @@ while (my $l = <$fh>) {
         push @{$renames{$pid}}, $a[1];
     } elsif ($ev eq "dirsync") {
         @{$pending{$pid}} = grep { dirof($_) ne $a[0] } @{$pending{$pid} || []};
+    } elsif ($ev eq "catalog") {
+        push @{$catalogs{$pid}}, $a[0];
     } elsif ($ev eq "reply") {
         $replies++;
         for my $p (@{$pending{$pid} || []}) {
@@ -108,10 +110,17 @@ while (my $l = <$fh>) {
             if (!$h0 || !$h1) {
                 print "object not renamed on both disks: @objs\n"; $bad++;
             }
+            my $c0 = grep { index($_, "$d0/") == 0 } @{$catalogs{$pid} || []};
+            my $c1 = grep { index($_, "$d1/") == 0 } @{$catalogs{$pid} || []};
+            if (!$c0 || !$c1) {
+                print "catalog not synced on both disks before reply\n";
+                $bad++;
+            }
         }
         $pending{$pid} = [];
         $renames{$pid} = [];
         $synced{$pid} = {};
+        $catalogs{$pid} = [];
     }
 }
 if ($replies < $min) { print "only $replies replies traced\n"; $bad++; }
@@ -133,8 +142,8 @@ for b in bad1 bad2 bad3 bad4; do
         fail "checker accepted $b"
     fi
 done
-printf '1 fsync %s/b/t\n1 fsync %s/b/t2\n1 rename %s/b/t %s/b/k\n1 dirsync %s/b\n1 rename %s/b/t2 %s/b/k\n1 dirsync %s/b\n1 reply 200\n' \
-    "$D0" "$D1" "$D0" "$D0" "$D0" "$D1" "$D1" "$D1" > "$WORK/good"
+printf '1 fsync %s/b/t\n1 catalog %s/b.db\n1 fsync %s/b/t2\n1 catalog %s/b.db\n1 rename %s/b/t %s/b/k\n1 dirsync %s/b\n1 rename %s/b/t2 %s/b/k\n1 dirsync %s/b\n1 reply 200\n' \
+    "$D0" "$D0" "$D1" "$D1" "$D0" "$D0" "$D0" "$D1" "$D1" "$D1" > "$WORK/good"
 perl "$WORK/check.pl" "$WORK/good" "$D0" "$D1" 1 >/dev/null ||
     fail "checker rejected a good trace"
 echo "ok: order checker rejects missing/late dirsync, unsynced rename, one disk"

@@ -22,6 +22,8 @@
 #include "stash.h"
 #include "crc64_nvme.h"
 #include "xxhash.h"
+#include "objv2.h"
+#include "catalog.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -59,9 +61,9 @@ static struct stash_config g_cfg = {0};
  * "fsync <path>", "rename <from> <to>", "dirsync <dir>", and reply.c
  * adds "reply <status>", so a test can prove the order. */
 int stash_fs_trace_fd = -1;
-/* STASH_TEST_RENAME_DELAY_MS (regress only): sleep between the data and
- * the .meta rename of a PUT, so a test can show that the parent keeps
- * readers and writers of one key apart. */
+/* STASH_TEST_RENAME_DELAY_MS (regress only): sleep after the bytes and
+ * the catalog are synced and before the new name is published, so a
+ * test can show readers do not observe a torn object. */
 static unsigned g_test_rename_delay_ms;
 
 void
@@ -535,6 +537,9 @@ int stash_init(const struct stash_config *cfg) {
         if (mkdir(g_disk[i], 0755) < 0 && errno != EEXIST)
             return STASH_ERR_IO;
     }
+    if (stash_catalog_boot() != STASH_OK)
+        return STASH_ERR_IO;
+    stash_convert_start();
     return STASH_OK;
 }
 
@@ -559,6 +564,49 @@ const char *
 stash_disk(int i)
 {
     return disk_of(i);
+}
+
+int
+stash_disk_index(const char *key)
+{
+    return disk_index(key);
+}
+
+int
+stash_find_object(char *buf, size_t buflen, const char *bucket,
+    const char *key)
+{
+    return find_obj_path(buf, buflen, bucket, key);
+}
+
+int
+stash_mkdir_for(const char *file_path)
+{
+    return mkdir_parents(file_path);
+}
+
+int
+stash_fsync_file(int fd, const char *path)
+{
+    return fs_fsync(fd, path);
+}
+
+int
+stash_rename_file(const char *from, const char *to)
+{
+    return fs_rename(from, to);
+}
+
+int
+stash_dirsync_file(const char *file_path)
+{
+    return fs_dirsync(file_path);
+}
+
+unsigned
+stash_test_rename_delay(void)
+{
+    return g_test_rename_delay_ms;
 }
 
 int
@@ -595,12 +643,32 @@ stash_mkbucket(const char *bucket)
     if (!bucket_ok(bucket))
         return STASH_ERR_INVAL;
     for (i = 0; i < (g_ndisks > 0 ? g_ndisks : 1); i++) {
+        char db[1100];
+        struct stat dbst;
+        int dn = snprintf(db, sizeof db, "%s/%s.db", disk_of(i), bucket);
+
+        if (dn > 0 && (size_t)dn < sizeof db &&
+            lstat(db, &dbst) == 0 && S_ISDIR(dbst.st_mode))
+            return STASH_ERR_INVAL;
+    }
+    for (i = 0; i < (g_ndisks > 0 ? g_ndisks : 1); i++) {
         char path[1024];
+        struct stat st;
         int n = snprintf(path, sizeof(path), "%s/%s", disk_of(i), bucket);
         if (n < 0 || (size_t)n >= sizeof(path))
             return STASH_ERR_INVAL;
+        if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode))
+            return STASH_ERR_INVAL;
         if (mkdir(path, 0755) < 0 && errno != EEXIST)
             return STASH_ERR_IO;
+        {
+            char db[1100];
+            int dn = snprintf(db, sizeof db, "%s.db", path);
+
+            if (dn > 0 && (size_t)dn < sizeof db &&
+                stash_catalog_create(db) != 0)
+                return STASH_ERR_IO;
+        }
     }
     return STASH_OK;
 }
@@ -743,6 +811,13 @@ stash_rmbucket(const char *bucket)
             fprintf(stderr, "stash: rmbucket %s: cannot remove %s: %s\n",
                 bucket, path, strerror(errno));
             return STASH_ERR_IO;
+        }
+        {
+            char db[1100];
+            int dn = snprintf(db, sizeof db, "%s.db", path);
+
+            if (dn > 0 && (size_t)dn < sizeof db)
+                unlink(db);
         }
     }
     return STASH_OK;
@@ -950,6 +1025,20 @@ int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
 
     in_fd = open(obj_path, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) return STASH_ERR_NOTFOUND;
+    {
+        unsigned char mag[2];
+        ssize_t nr = read(in_fd, mag, 2);
+        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+            uint64_t id;
+            char hx[41], hh[41];
+            if (objv2_verify(in_fd, &id, hx, hh) != 0) {
+                close(in_fd);
+                return STASH_ERR_CRC;
+            }
+            offset += OBJV2_HDR;
+        }
+        lseek(in_fd, 0, SEEK_SET);
+    }
     if (fstat(in_fd, &st) != 0) {
         close(in_fd);
         return STASH_ERR_IO;
@@ -983,6 +1072,56 @@ int stash_head(const char *bucket, const char *key, struct stash_meta *meta) {
     if (!meta) return STASH_ERR_INVAL;
     if (find_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
         return STASH_ERR_NOTFOUND;
+    fd = open(obj_path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        unsigned char mag[2];
+        ssize_t nr = read(fd, mag, 2);
+        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+            uint64_t id;
+            char hx[41], hh[41];
+            stash_catalog *cat = NULL;
+            struct stash_catrec rec;
+            int di, ok = 0;
+
+            memset(&rec, 0, sizeof rec);
+
+            if (objv2_verify(fd, &id, hx, hh) != 0) {
+                close(fd);
+                return STASH_ERR_CRC;
+            }
+            close(fd);
+            fd = -1;
+            for (di = 0; di < g_ndisks; di++) {
+                char db[1100];
+                size_t dl = strlen(disk_of(di));
+                if (strncmp(obj_path, disk_of(di), dl) != 0 ||
+                    obj_path[dl] != '/')
+                    continue;
+                snprintf(db, sizeof db, "%s/%s.db", disk_of(di), bucket);
+                if (stash_catalog_open(db, &cat) != 0)
+                    return STASH_ERR_IO;
+                if (stash_catalog_get(cat, key, &rec) == 0 &&
+                    rec.rowid == id)
+                    ok = 1;
+                stash_catalog_close(cat);
+                break;
+            }
+            if (!ok)
+                return STASH_ERR_CRC;
+            memset(meta, 0, sizeof *meta);
+            meta->size = rec.size;
+            meta->mtime = rec.mtime;
+            meta->crc64 = rec.crc64;
+            meta->xxh3_lo = rec.xxh_lo;
+            meta->xxh3_hi = rec.xxh_hi;
+            meta->etag_len = rec.etag_len;
+            if (rec.etag_len > 0 && rec.etag_len <= 18)
+                memcpy(meta->etag, rec.etag, (size_t)rec.etag_len);
+            return STASH_OK;
+        }
+        close(fd);
+        fd = -1;
+    }
     n = snprintf(meta_path, sizeof(meta_path), "%s.meta", obj_path);
     if (n < 0 || (size_t)n >= sizeof(meta_path))
         return STASH_ERR_INVAL;
@@ -996,115 +1135,132 @@ int stash_head(const char *bucket, const char *key, struct stash_meta *meta) {
     return rc == 0 ? STASH_OK : STASH_ERR_IO;
 }
 
-/* DELETE object */
+/* DELETE object. The file and the catalog row go together, on every
+ * disk, and a leftover .meta from an unconverted object goes too. */
 int stash_delete(const char *bucket, const char *key) {
     char obj_path[1024];
-    char meta_path[1100];
-    struct stat st;
-    int n;
+    int i, nd;
 
     if (find_obj_path(obj_path, sizeof(obj_path), bucket, key) != 0)
         return STASH_ERR_NOTFOUND;
-    if (lstat(obj_path, &st) != 0)
-        return STASH_ERR_NOTFOUND;
-    n = snprintf(meta_path, sizeof(meta_path), "%s.meta", obj_path);
-    if (n < 0 || (size_t)n >= sizeof(meta_path))
-        return STASH_ERR_INVAL;
-    unlink(meta_path);
-    if (unlink(obj_path) != 0 && errno != ENOENT)
-        return STASH_ERR_IO;
-    if (g_ndisks == 2) {
-        int i;
-        for (i = 0; i < g_ndisks; i++) {
-            char alt[1024], am[1100];
-            int an = snprintf(alt, sizeof alt, "%s/%s/%s",
-                disk_of(i), bucket, key);
-            if (an < 0 || (size_t)an >= sizeof alt)
-                continue;
-            an = snprintf(am, sizeof am, "%s.meta", alt);
-            if (an > 0 && (size_t)an < sizeof am)
-                unlink(am);
-            unlink(alt);
-        }
+    nd = g_ndisks > 0 ? g_ndisks : 1;
+    for (i = 0; i < nd; i++) {
+        char meta_path[1100];
+        int n = snprintf(meta_path, sizeof meta_path, "%s/%s/%s.meta",
+            disk_of(i), bucket, key);
+        if (n > 0 && (size_t)n < sizeof meta_path)
+            unlink(meta_path);
     }
-    return STASH_OK;
+    return stash_object_remove(bucket, key);
 }
 
 /* Copy src onto dst. Bytes stay in this process. The stored etag is
  * kept as-is, including a multipart "-N" etag, because that etag is not
- * the MD5 of the concatenated object. */
+ * the MD5 of the concatenated object. The payload is published, so a
+ * v2 header is not treated as object bytes. */
 int
 stash_copy_object(const char *dst_bucket, const char *dst_key,
     const char *src_bucket, const char *src_key, struct stash_meta *out)
 {
-    char src[1024], dst[1024], tmp[1200];
-    char meta_path[1100], meta_tmp[1200];
+    return stash_copy_replace(dst_bucket, dst_key, src_bucket, src_key, out,
+        0, NULL, NULL, NULL, NULL, NULL, 0);
+}
+
+int
+stash_copy_replace(const char *dst_bucket, const char *dst_key,
+    const char *src_bucket, const char *src_key, struct stash_meta *out,
+    int replace, const char *ctype, const char *disp, const char *cache,
+    const char *enc, const void *extra, size_t extra_len)
+{
+    char src[1024];
     struct stash_meta m;
-    int mfd = -1, n;
-    int brc;
+    struct stash_catrec rec;
+    stash_catalog *cat = NULL;
+    int fd = -1, brc, same, i;
+    off_t off = 0;
+    uint64_t len;
+    struct stat st;
+    const char *use_ct, *use_disp, *use_cache, *use_enc;
+    const void *use_extra;
+    size_t use_elen;
 
     if (out == NULL)
         return STASH_ERR_INVAL;
     if (!bucket_ok(dst_bucket) || !key_writable(dst_key) ||
         !bucket_ok(src_bucket) || !key_ok(src_key))
         return STASH_ERR_INVAL;
-    if (strcmp(dst_bucket, src_bucket) == 0 && strcmp(dst_key, src_key) == 0)
+    same = strcmp(dst_bucket, src_bucket) == 0 &&
+        strcmp(dst_key, src_key) == 0;
+    if (same && !replace)
         return STASH_ERR_INVAL;
     brc = stash_bucket_exists(dst_bucket);
     if (brc != STASH_OK)
         return brc;
     memset(&m, 0, sizeof m);
+    memset(&rec, 0, sizeof rec);
     if (stash_head(src_bucket, src_key, &m) != STASH_OK)
         return STASH_ERR_NOTFOUND;
     if (find_obj_path(src, sizeof src, src_bucket, src_key) != 0)
         return STASH_ERR_NOTFOUND;
-    if (make_obj_path(dst, sizeof dst, dst_bucket, dst_key) != 0)
-        return STASH_ERR_INVAL;
-    if (mkdir_parents(dst) != 0)
+    fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return STASH_ERR_NOTFOUND;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
         return STASH_ERR_IO;
-    tmp[0] = '\0';
-    if (copy_to_tmp(src, dst, tmp, sizeof tmp) != 0)
-        return STASH_ERR_IO;
-    n = snprintf(meta_path, sizeof meta_path, "%s.meta", dst);
-    if (n < 0 || (size_t)n >= sizeof meta_path) {
-        unlink(tmp);
-        return STASH_ERR_INVAL;
     }
-    n = snprintf(meta_tmp, sizeof meta_tmp, "%s.meta.tmp.%d.%u", dst,
-        (int)getpid(), g_copy_seq++);
-    if (n < 0 || (size_t)n >= sizeof meta_tmp) {
-        unlink(tmp);
-        return STASH_ERR_INVAL;
+    len = (uint64_t)st.st_size;
+    {
+        unsigned char mag[2];
+        ssize_t nr = pread(fd, mag, 2, 0);
+        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+            uint64_t id;
+            char hx[41], hh[41];
+            if (objv2_verify(fd, &id, hx, hh) != 0 ||
+                st.st_size < OBJV2_HDR) {
+                close(fd);
+                return STASH_ERR_CRC;
+            }
+            off = OBJV2_HDR;
+            len = (uint64_t)st.st_size - OBJV2_HDR;
+        }
     }
+    use_ct = replace ? ctype : NULL;
+    use_disp = replace ? disp : NULL;
+    use_cache = replace ? cache : NULL;
+    use_enc = replace ? enc : NULL;
+    use_extra = replace ? extra : NULL;
+    use_elen = replace ? extra_len : 0;
+    if (!replace) {
+        for (i = 0; i < (g_ndisks > 0 ? g_ndisks : 1); i++) {
+            char db[1100];
+            size_t dl = strlen(disk_of(i));
+            if (strncmp(src, disk_of(i), dl) != 0 || src[dl] != '/')
+                continue;
+            if (snprintf(db, sizeof db, "%s/%s.db", disk_of(i),
+                src_bucket) >= (int)sizeof db)
+                break;
+            if (stash_catalog_open(db, &cat) == 0) {
+                if (stash_catalog_get(cat, src_key, &rec) == 0) {
+                    use_ct = rec.content_type;
+                    use_disp = rec.content_disp;
+                    use_cache = rec.cache_control;
+                    use_enc = rec.content_enc;
+                    use_extra = rec.extra;
+                    use_elen = rec.extra_len;
+                }
+                stash_catalog_close(cat);
+            }
+            break;
+        }
+    }
+    m.size = len;
     m.mtime = (uint64_t)time(NULL);
-    mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (mfd < 0) {
-        unlink(tmp);
-        return STASH_ERR_IO;
-    }
-    if (stash_meta_write(mfd, dst_key, &m) != 0 ||
-        fs_fsync(mfd, meta_tmp) != 0) {
-        close(mfd);
-        unlink(meta_tmp);
-        unlink(tmp);
-        return STASH_ERR_IO;
-    }
-    close(mfd);
-    mfd = -1;
-    if (fs_rename(tmp, dst) != 0) {
-        unlink(tmp);
-        unlink(meta_tmp);
-        return STASH_ERR_IO;
-    }
-    if (fs_rename(meta_tmp, meta_path) != 0) {
-        unlink(dst);
-        unlink(meta_tmp);
-        return STASH_ERR_IO;
-    }
-    if (fs_dirsync(dst) != 0)
-        return STASH_ERR_IO;
-    if (mirror_pair(dst_bucket, dst_key, dst, meta_path) != 0)
-        return STASH_ERR_IO;
+    brc = stash_publish(dst_bucket, dst_key, fd, off, len, &m,
+        use_ct, use_disp, use_cache, use_enc, use_extra, use_elen);
+    close(fd);
+    if (brc != STASH_OK)
+        return brc;
     *out = m;
     return STASH_OK;
 }
@@ -1406,22 +1562,9 @@ int stash_multipart_complete(const char *bucket, const char *key,
     
     stash_buf_release(buf);
     
-    if (fs_fsync(out_fd, tmp_path) != 0) {
-        close(out_fd);
-        unlink(tmp_path);
-        return STASH_ERR_IO;
-    }
-    close(out_fd);
-    
-    if (fs_rename(tmp_path, obj_path) != 0) {
-        unlink(tmp_path);
-        return STASH_ERR_IO;
-    }
     {
         struct stash_meta m;
-        char meta_path[1100];
-        char meta_tmp[1200];
-        int mfd, mn;
+        int prc;
         memset(&m, 0, sizeof m);
         m.size = (uint64_t)offset;
         m.mtime = (uint64_t)time(NULL);
@@ -1433,37 +1576,12 @@ int stash_multipart_complete(const char *bucket, const char *key,
         m.etag[MD5_DIGEST_LENGTH] = (uint8_t)(part_count & 0xff);
         m.etag[MD5_DIGEST_LENGTH + 1] = (uint8_t)((part_count >> 8) & 0xff);
         m.etag_len = MD5_DIGEST_LENGTH + 2;
-        mn = snprintf(meta_path, sizeof meta_path, "%s.meta", obj_path);
-        if (mn < 0 || (size_t)mn >= sizeof meta_path)
-            return STASH_ERR_IO;
-        mn = snprintf(meta_tmp, sizeof meta_tmp, "%s.tmp.%d.%u",
-            meta_path, (int)getpid(), g_copy_seq++);
-        if (mn < 0 || (size_t)mn >= sizeof meta_tmp)
-            return STASH_ERR_IO;
-        mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (mfd < 0)
-            return STASH_ERR_IO;
-        if (stash_meta_write(mfd, key, &m) != 0) {
-            close(mfd);
-            unlink(meta_tmp);
-            return STASH_ERR_IO;
-        }
-        if (fs_fsync(mfd, meta_tmp) != 0) {
-            close(mfd);
-            unlink(meta_tmp);
-            return STASH_ERR_IO;
-        }
-        close(mfd);
-        if (fs_rename(meta_tmp, meta_path) != 0) {
-            unlink(meta_tmp);
-            return STASH_ERR_IO;
-        }
-        if (fs_dirsync(obj_path) != 0)
-            return STASH_ERR_IO;
-        if (mirror_pair(bucket, key, obj_path, meta_path) != 0)
-            return STASH_ERR_IO;
+        prc = stash_publish(bucket, key, out_fd, 0, (uint64_t)offset, &m,
+            NULL, NULL, NULL, NULL, NULL, 0);
+        close(out_fd);
+        unlink(tmp_path);
+        return prc;
     }
-    return STASH_OK;
 }
 
 int stash_multipart_abort(const char *bucket, const char *key,
@@ -1738,7 +1856,7 @@ stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
         close(fd);
         return STASH_OK;
     }
-    if (stash_pwrite_full(fd, buf, n, (off_t)offset) == 0)
+    if (stash_pwrite_full(fd, buf, n, (off_t)offset + OBJV2_HDR) == 0)
         rc = STASH_OK;
     close(fd);
     return rc == STASH_OK ? STASH_OK : STASH_ERR_IO;
@@ -1758,10 +1876,11 @@ stash_circuit_abort(const char *bucket, const char *key, const char *tag)
 
 int
 stash_circuit_commit(const char *bucket, const char *key, const char *tag,
-    const struct stash_meta *meta)
+    const struct stash_meta *meta, const char *ctype, const char *disp,
+    const char *cache, const char *enc, const void *extra, size_t extra_len)
 {
-    char obj[1024], tmp[1200], meta_path[1100], meta_tmp[1200];
-    int fd = -1, mfd = -1, n;
+    char obj[1024], tmp[1200];
+    int fd = -1;
 
     if (meta == NULL)
         return STASH_ERR_INVAL;
@@ -1771,57 +1890,41 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
         return STASH_ERR_IO;
     if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
         return STASH_ERR_INVAL;
-    n = snprintf(meta_path, sizeof meta_path, "%s.meta", obj);
-    if (n < 0 || (size_t)n >= sizeof meta_path)
-        return STASH_ERR_INVAL;
-    n = snprintf(meta_tmp, sizeof meta_tmp, "%s.meta.tmp.cir.%s", obj, tag);
-    if (n < 0 || (size_t)n >= sizeof meta_tmp)
-        return STASH_ERR_INVAL;
 
     fd = open(tmp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0)
         return STASH_ERR_IO;
-    if (fs_fsync(fd, tmp) != 0) {
+    {
+        struct stat st;
+        uint64_t plen = 0;
+        int prc;
+
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            unlink(tmp);
+            return STASH_ERR_IO;
+        }
+        if (st.st_size == 0) {
+            if (ftruncate(fd, OBJV2_HDR) != 0) {
+                close(fd);
+                unlink(tmp);
+                return STASH_ERR_IO;
+            }
+            plen = 0;
+        } else if (st.st_size < OBJV2_HDR) {
+            close(fd);
+            unlink(tmp);
+            return STASH_ERR_IO;
+        } else {
+            plen = (uint64_t)st.st_size - OBJV2_HDR;
+        }
+        prc = stash_publish(bucket, key, fd, OBJV2_HDR, plen, meta,
+            ctype, disp, cache, enc, extra, extra_len);
         close(fd);
         unlink(tmp);
-        return STASH_ERR_IO;
+        if (prc != STASH_OK)
+            return prc;
     }
-    close(fd);
-    fd = -1;
-
-    mfd = open(meta_tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (mfd < 0) {
-        unlink(tmp);
-        return STASH_ERR_IO;
-    }
-    if (stash_meta_write(mfd, key, meta) != 0 ||
-        fs_fsync(mfd, meta_tmp) != 0) {
-        close(mfd);
-        unlink(meta_tmp);
-        unlink(tmp);
-        return STASH_ERR_IO;
-    }
-    close(mfd);
-    mfd = -1;
-    if (fs_rename(tmp, obj) != 0) {
-        unlink(tmp);
-        unlink(meta_tmp);
-        return STASH_ERR_IO;
-    }
-    if (g_test_rename_delay_ms > 0)
-        usleep(g_test_rename_delay_ms * 1000);
-    if (fs_rename(meta_tmp, meta_path) != 0) {
-        unlink(obj);
-        unlink(meta_tmp);
-        return STASH_ERR_IO;
-    }
-    if (fs_dirsync(obj) != 0)
-        return STASH_ERR_IO;
-    if (mirror_pair(bucket, key, obj, meta_path) != 0)
-        return STASH_ERR_IO;
-    /* The HTTP line is written in net, after this process has already
-     * fsync'd, renamed, and dirsync'd both disks. Trace the reply here
-     * so the order is visible on the shuttle that did the durable work. */
     stash_fs_trace("reply", "200", NULL);
     return STASH_OK;
 }
@@ -1842,6 +1945,19 @@ stash_circuit_pread(const char *bucket, const char *key,
     fd = open(obj, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return STASH_ERR_NOTFOUND;
+    {
+        unsigned char mag[2];
+        ssize_t nr = read(fd, mag, 2);
+        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+            uint64_t id;
+            char hx[41], hh[41];
+            if (objv2_verify(fd, &id, hx, hh) != 0) {
+                close(fd);
+                return STASH_ERR_CRC;
+            }
+            offset += OBJV2_HDR;
+        }
+    }
     rc = stash_pread_full(fd, buf, n, (off_t)offset);
     close(fd);
     return rc == 0 ? STASH_OK : STASH_ERR_IO;

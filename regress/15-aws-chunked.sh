@@ -257,8 +257,16 @@ my $r = req("PUT", "/ck/good.bin", $good,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
 ok($r->{status} == 200, "good aws-chunked PUT status $r->{status}");
 ok($r->{crc} eq $crc_b64, "PUT response x-amz-checksum-crc64nvme ($r->{crc})");
-my $stored = -f "$data/ck/good.bin" ? do { open my $f, "<:raw", "$data/ck/good.bin";
-    local $/; <$f> } : undef;
+sub obj_bytes {
+    my ($path) = @_;
+    open my $f, "<:raw", $path or return undef;
+    my $mag;
+    read $f, $mag, 2;
+    seek $f, (defined $mag && $mag eq "M2") ? 92 : 0, 0;
+    local $/;
+    return scalar <$f>;
+}
+my $stored = -f "$data/ck/good.bin" ? obj_bytes("$data/ck/good.bin") : undef;
 print "stored=", defined $stored ? length($stored) : "missing",
     " payload=", length($payload), "\n";
 ok(defined $stored && $stored eq $payload, "stored object equals decoded payload");
@@ -274,8 +282,8 @@ ok(!-e "$data/ck/badcrc.bin", "bad CRC stores nothing");
 # overwrite attempt on good.bin
 $r = req("PUT", "/ck/good.bin", $bad,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && do { open my $f, "<:raw", "$data/ck/good.bin";
-    local $/; <$f> } eq $payload, "bad CRC leaves existing object intact");
+ok($r->{status} == 400 && obj_bytes("$data/ck/good.bin") eq $payload,
+    "bad CRC leaves existing object intact");
 
 # 3. Truncated chunk (connection ends mid chunk data).
 my $trunc = substr($good, 0, 5000);

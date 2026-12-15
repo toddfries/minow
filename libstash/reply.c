@@ -21,13 +21,16 @@
  */
 
 #include "stash.h"
+#include "objv2.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_close_after;
 static int g_resp_status;
@@ -275,6 +278,27 @@ item_add(struct list_item **items, size_t *n, size_t *cap, const char *name,
 	return 0;
 }
 
+/* A v2 file's st_size includes the fixed header. List the payload. */
+static unsigned long long
+listed_size(const char *path, const struct stat *st)
+{
+	unsigned char mag[4];
+	int fd;
+	ssize_t n;
+
+	if (st->st_size < OBJV2_HDR)
+		return (unsigned long long)st->st_size;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return (unsigned long long)st->st_size;
+	n = read(fd, mag, sizeof mag);
+	close(fd);
+	if (n == 4 && mag[0] == 'M' && mag[1] == '2' && mag[2] == 2 &&
+	    mag[3] == 0)
+		return (unsigned long long)st->st_size - OBJV2_HDR;
+	return (unsigned long long)st->st_size;
+}
+
 static int
 walk_dir(const char *dirpath, const char *rel, const char *prefix,
     const char *delim, struct list_item **items, size_t *n, size_t *cap)
@@ -339,7 +363,7 @@ walk_dir(const char *dirpath, const char *rel, const char *prefix,
 				continue;
 			}
 		}
-		if (item_add(items, n, cap, key, 0, (unsigned long long)st.st_size,
+		if (item_add(items, n, cap, key, 0, listed_size(path, &st),
 		    st.st_mtime) != 0) {
 			closedir(dir);
 			return -1;

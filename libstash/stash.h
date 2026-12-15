@@ -231,17 +231,61 @@ int stash_mkbucket(const char *bucket);
 int stash_rmbucket(const char *bucket);
 /* STASH_OK if the bucket directory is on any data disk. */
 int stash_bucket_exists(const char *bucket);
-/* Copy object bytes and the stored meta (etag, checksums, size) onto
- * dst. New mtime. Same durability as PUT: fsync, rename, directory
- * fsync, mirror. STASH_ERR_INVAL if dst is src. STASH_ERR_NOTFOUND if
- * the source object is gone. The caller checks that both buckets exist. */
+/* Copy object bytes and the stored record onto dst. New mtime.
+ * Same durability as PUT. STASH_ERR_INVAL if dst is src and replace
+ * is 0. STASH_ERR_NOTFOUND if the source object is gone. The caller
+ * checks that both buckets exist. replace non-zero stores the given
+ * headers (NULL is empty) instead of the source record, and may name
+ * the same key. */
 int stash_copy_object(const char *dst_bucket, const char *dst_key,
     const char *src_bucket, const char *src_key, struct stash_meta *out);
+int stash_copy_replace(const char *dst_bucket, const char *dst_key,
+    const char *src_bucket, const char *src_key, struct stash_meta *out,
+    int replace, const char *ctype, const char *disp, const char *cache,
+    const char *enc, const void *extra, size_t extra_len);
+
+/* Publish payload bytes (already on fd at payload_off) as a v2 object
+ * on every data disk, with the catalog row synced before the rename.
+ * Header strings and extra may be NULL. Does not write a .meta file. */
+int stash_publish(const char *bucket, const char *key, int fd,
+    off_t payload_off, uint64_t payload_len, const struct stash_meta *meta,
+    const char *ctype, const char *disp, const char *cache, const char *enc,
+    const void *extra, size_t extra_len);
+/* 0 and *outlen set, or -1 when the blob would pass 32 names or 8192
+ * bytes, or a name or value contains CR, LF, or (names) a colon. */
+int stash_user_meta_pack(unsigned char *dst, size_t cap, size_t *outlen,
+    const char *const *names, const char *const *values, int n);
+/* HTTP header block, each line ending in CRLF. 0, or -1 if the blob
+ * does not parse or a stored field contains CR or LF. */
+int stash_headers_format(const char *ctype, const char *disp,
+    const char *cache, const char *enc, const void *extra, size_t extra_len,
+    char *out, size_t outcap);
+/* Header block for a stored object. Empty string when the object has
+ * no catalog row. STASH_ERR_CRC when the row's blob does not parse. */
+int stash_object_http(const char *bucket, const char *key,
+    char *out, size_t outcap);
+int stash_object_move(const char *src_bucket, const char *src_key,
+    const char *dst_bucket, const char *dst_key);
+int stash_object_remove(const char *bucket, const char *key);
+/* 1 converted one object, 0 nothing left, -1 error. */
+int stash_convert_one(void);
+int stash_catalog_boot(void);
+void stash_convert_start(void);
+int stash_test_write_legacy(const char *bucket, const char *key,
+    const void *data, size_t len);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,
                     int fsync_data);
 const char *stash_data_dir(void);
 int stash_ndisks(void);
 const char *stash_disk(int i);
+int stash_disk_index(const char *key);
+int stash_find_object(char *buf, size_t buflen, const char *bucket,
+    const char *key);
+int stash_mkdir_for(const char *file_path);
+int stash_fsync_file(int fd, const char *path);
+int stash_rename_file(const char *from, const char *to);
+int stash_dirsync_file(const char *file_path);
+unsigned stash_test_rename_delay(void);
 int stash_bucket_dir(char *buf, size_t buflen, const char *bucket);
 int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
                        off_t offset, size_t len);
@@ -283,7 +327,8 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
 int stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
     const void *buf, size_t n, uint64_t offset);
 int stash_circuit_commit(const char *bucket, const char *key, const char *tag,
-    const struct stash_meta *meta);
+    const struct stash_meta *meta, const char *ctype, const char *disp,
+    const char *cache, const char *enc, const void *extra, size_t extra_len);
 int stash_circuit_abort(const char *bucket, const char *key, const char *tag);
 int stash_circuit_pread(const char *bucket, const char *key,
     void *buf, size_t n, uint64_t offset);
@@ -298,7 +343,9 @@ int stash_circuit_shuttle_once(void);
 int stash_circuit_shuttle_queued(void);
 int stash_circuit_start_put(int fd, const char *bucket, const char *key,
     const char *size_str, int chunked, int len_known,
-    const char *payload_hash, const char *trailer);
+    const char *payload_hash, const char *trailer,
+    const char *ctype, const char *disp, const char *cache, const char *enc,
+    const void *extra, size_t extra_len);
 int stash_circuit_start_get(int fd, const char *bucket, const char *key,
     const char *range);
 void stash_circuit_pump(void);

@@ -122,6 +122,12 @@ struct cir_xfer {
 	char range[128];
 	char etag[40];
 	char crc_b64[16];
+	char ctype[128];
+	char cdisp[128];
+	char ccache[128];
+	char cenc[128];
+	unsigned char *uextra;
+	size_t uextra_len;
 	struct stash_body body;
 	MD5_CTX md5;
 	SHA256_CTX sha;
@@ -537,7 +543,9 @@ xfer_free(struct cir_xfer *x)
 	if (x->dg != NULL)
 		stash_digest_free(x->dg);
 	free(x->out);
+	free(x->uextra);
 	x->out = NULL;
+	x->uextra = NULL;
 	x->dg = NULL;
 	x->used = 0;
 }
@@ -686,6 +694,39 @@ note_progress(struct cir_xfer *x)
 	x->progress = time(NULL);
 }
 
+/* Append a u16 length and the bytes of s at *o within dst. */
+static int
+put_lp(unsigned char *dst, size_t cap, size_t *o, const char *s)
+{
+	size_t n = s != NULL ? strlen(s) : 0;
+
+	if (*o + 2 + n > cap)
+		return -1;
+	put_u16(dst + *o, (unsigned)n);
+	if (n > 0)
+		memcpy(dst + *o + 2, s, n);
+	*o += 2 + n;
+	return 0;
+}
+
+static int
+take_lp(const unsigned char *src, size_t n, size_t *o, char *dst, size_t cap)
+{
+	unsigned ln;
+
+	if (*o + 2 > n)
+		return -1;
+	ln = get_u16(src + *o);
+	*o += 2;
+	if (ln >= cap || *o + ln > n)
+		return -1;
+	if (ln > 0)
+		memcpy(dst, src + *o, ln);
+	dst[ln] = '\0';
+	*o += ln;
+	return 0;
+}
+
 static int
 put_finish_send(struct cir_xfer *x)
 {
@@ -748,6 +789,20 @@ put_finish_send(struct cir_xfer *x)
 	}
 	memcpy(pay + names, dig, sizeof dig);
 	n = names + sizeof dig;
+	if (put_lp(pay, CIR_CHUNK, &n, x->ctype) != 0 ||
+	    put_lp(pay, CIR_CHUNK, &n, x->cdisp) != 0 ||
+	    put_lp(pay, CIR_CHUNK, &n, x->ccache) != 0 ||
+	    put_lp(pay, CIR_CHUNK, &n, x->cenc) != 0 ||
+	    n + 4 + x->uextra_len > CIR_CHUNK) {
+		free(pay);
+		xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
+		return -1;
+	}
+	put_u32(pay + n, (uint32_t)x->uextra_len);
+	n += 4;
+	if (x->uextra_len > 0)
+		memcpy(pay + n, x->uextra, x->uextra_len);
+	n += x->uextra_len;
 	rc = send_op(x, OP_FINISH, 0, 0, pay, n);
 	free(pay);
 	if (rc == 1) {
@@ -875,16 +930,24 @@ http_date(uint64_t mtime, char *out, size_t outsz)
 }
 
 static void
-get_after_stat(struct cir_xfer *x, const char *text)
+get_after_stat(struct cir_xfer *x, char *text)
 {
 	unsigned long long size = 0, mtime = 0;
 	char etag[40] = "";
-	char extra[512];
 	char date[64];
+	char *hdrs = "";
 	uint64_t start, end, len;
 	int status = 200;
 	const char *reason = "OK";
 
+	{
+		char *nl = strchr(text, '\n');
+
+		if (nl != NULL) {
+			*nl = '\0';
+			hdrs = nl + 1;
+		}
+	}
 	if (sscanf(text, "%llu %llu %39s", &size, &mtime, etag) < 2) {
 		xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 		return;
@@ -941,28 +1004,25 @@ get_after_stat(struct cir_xfer *x, const char *text)
 	}
 	date[0] = '\0';
 	http_date((uint64_t)mtime, date, sizeof date);
-	snprintf(extra, sizeof extra,
-	    "%s%s%s%s%s",
-	    status == 206 ? "Content-Range: bytes " : "",
-	    status == 206 ? "" : "",
-	    "Accept-Ranges: bytes\r\n",
-	    etag[0] ? "ETag: \"" : "",
-	    "");
-	/* rebuild cleanly */
 	{
-		char er[640];
+		size_t ercap = 640 + strlen(hdrs) + 8;
+		char *er = malloc(ercap);
 		int k = 0;
 
+		if (er == NULL) {
+			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
+			return;
+		}
 		er[0] = '\0';
 		if (status == 206) {
-			k = snprintf(er, sizeof er,
+			k = snprintf(er, ercap,
 			    "Content-Range: bytes %llu-%llu/%llu\r\n",
 			    (unsigned long long)start,
 			    (unsigned long long)end, size);
 		}
 		if (k < 0)
 			k = 0;
-		snprintf(er + k, sizeof er - (size_t)k,
+		snprintf(er + k, ercap - (size_t)k,
 		    "Accept-Ranges: bytes\r\n%s%s%s%s%s",
 		    etag[0] ? "ETag: \"" : "",
 		    etag,
@@ -971,14 +1031,21 @@ get_after_stat(struct cir_xfer *x, const char *text)
 		    date[0] ? date : "");
 		if (date[0]) {
 			size_t L = strlen(er);
-			if (L + 3 < sizeof er)
+			if (L + 3 < ercap)
 				memcpy(er + L, "\r\n", 3);
+		}
+		if (hdrs[0] != '\0') {
+			size_t L = strlen(er);
+			if (L + strlen(hdrs) + 1 < ercap)
+				memcpy(er + L, hdrs, strlen(hdrs) + 1);
 		}
 		stash_tcp_nodelay(x->fd, 1);
 		if (stash_http_header(x->fd, status, reason, len, er) != 0) {
+			free(er);
 			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 			return;
 		}
+		free(er);
 	}
 	x->hdrs = 1;
 	x->http = status;
@@ -1035,12 +1102,17 @@ on_reply(struct cir_xfer *x, int op, uint64_t offset, int status,
 		return;
 	}
 	if (x->kind == 2 && x->phase == PH_STAT && op == OP_ACK) {
-		char text[160];
-		size_t c = paylen < sizeof text - 1 ? paylen : sizeof text - 1;
+		char *text = malloc(paylen + 1);
 
-		memcpy(text, pay, c);
-		text[c] = '\0';
+		if (text == NULL) {
+			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
+			return;
+		}
+		if (paylen > 0)
+			memcpy(text, pay, paylen);
+		text[paylen] = '\0';
 		get_after_stat(x, text);
+		free(text);
 		return;
 	}
 	if (x->kind == 2 && op == OP_DATA) {
@@ -1157,23 +1229,44 @@ handle_frame(const unsigned char *msg, size_t n)
 		}
 		if (op == OP_STAT) {
 			struct stash_meta m;
-			char text[96];
-			char et[33];
+			char et[48];
+			char http[12288];
+			char *text;
 			int rc = stash_head(bucket, key, &m);
+			int hr;
 
 			if (rc != STASH_OK) {
 				reply_frame(OP_ERR, xfer, 0, rc, 0, NULL, 0);
 				return;
 			}
-			if (m.etag_len == 16)
+			hr = stash_object_http(bucket, key, http, sizeof http);
+			if (hr == STASH_ERR_CRC) {
+				reply_frame(OP_ERR, xfer, 0, STASH_ERR_CRC, 0,
+				    NULL, 0);
+				return;
+			}
+			if (hr != STASH_OK)
+				http[0] = '\0';
+			et[0] = '\0';
+			if (m.etag_len == 16 || m.etag_len == 18)
 				hex16(m.etag, et);
-			else
-				et[0] = '\0';
-			snprintf(text, sizeof text, "%llu %llu %s",
+			if (m.etag_len == 18)
+				snprintf(et + strlen(et),
+				    sizeof et - strlen(et), "-%u",
+				    (unsigned)m.etag[16] |
+				    ((unsigned)m.etag[17] << 8));
+			text = malloc(96 + strlen(http) + 2);
+			if (text == NULL) {
+				reply_frame(OP_ERR, xfer, 0, STASH_ERR_NOMEM,
+				    0, NULL, 0);
+				return;
+			}
+			snprintf(text, 96 + strlen(http) + 2, "%llu %llu %s\n%s",
 			    (unsigned long long)m.size,
-			    (unsigned long long)m.mtime, et);
+			    (unsigned long long)m.mtime, et, http);
 			reply_frame(OP_ACK, xfer, 0, STASH_OK, 0, text,
 			    strlen(text));
+			free(text);
 			return;
 		}
 		if (op == OP_ABORT) {
@@ -1184,6 +1277,9 @@ handle_frame(const unsigned char *msg, size_t n)
 		if (op == OP_FINISH) {
 			struct stash_meta m;
 			const unsigned char *d;
+			char ctype[128], disp[128], cache[128], enc[128];
+			unsigned char *extra = NULL;
+			size_t elen = 0, o = 48;
 			int rc;
 
 			if (rawlen < 32 + 16) {
@@ -1200,7 +1296,40 @@ handle_frame(const unsigned char *msg, size_t n)
 			memcpy(m.etag, d + 32, 16);
 			m.etag_len = 16;
 			m.mtime = (uint64_t)time(NULL);
-			rc = stash_circuit_commit(bucket, key, tag, &m);
+			ctype[0] = disp[0] = cache[0] = enc[0] = '\0';
+			if (rawlen > 48) {
+				uint32_t el;
+
+				if (take_lp(d, rawlen, &o, ctype, sizeof ctype) != 0 ||
+				    take_lp(d, rawlen, &o, disp, sizeof disp) != 0 ||
+				    take_lp(d, rawlen, &o, cache, sizeof cache) != 0 ||
+				    take_lp(d, rawlen, &o, enc, sizeof enc) != 0 ||
+				    o + 4 > rawlen) {
+					reply_frame(OP_ERR, xfer, 0,
+					    STASH_ERR_INVAL, 0, NULL, 0);
+					return;
+				}
+				el = get_u32(d + o);
+				o += 4;
+				if ((size_t)el > 8192 || o + el != rawlen) {
+					reply_frame(OP_ERR, xfer, 0,
+					    STASH_ERR_INVAL, 0, NULL, 0);
+					return;
+				}
+				elen = el;
+				if (elen > 0) {
+					extra = malloc(elen);
+					if (extra == NULL) {
+						reply_frame(OP_ERR, xfer, 0,
+						    STASH_ERR_NOMEM, 0, NULL, 0);
+						return;
+					}
+					memcpy(extra, d + o, elen);
+				}
+			}
+			rc = stash_circuit_commit(bucket, key, tag, &m,
+			    ctype, disp, cache, enc, extra, elen);
+			free(extra);
 			if (rc != STASH_OK)
 				stash_circuit_abort(bucket, key, tag);
 			reply_frame(rc == STASH_OK ? OP_ACK : OP_ERR, xfer, 0,
@@ -1455,20 +1584,59 @@ start_common(int fd)
 	return x;
 }
 
+static int
+std_header_ok(const char *s)
+{
+	size_t n;
+
+	if (s == NULL || s[0] == '\0')
+		return 1;
+	n = strlen(s);
+	if (n > 127)
+		return 0;
+	if (strchr(s, '\r') != NULL || strchr(s, '\n') != NULL)
+		return 0;
+	return 1;
+}
+
 int
 stash_circuit_start_put(int fd, const char *bucket, const char *key,
     const char *size_str, int chunked, int len_known, const char *payload_hash,
-    const char *trailer)
+    const char *trailer, const char *ctype, const char *disp,
+    const char *cache, const char *enc, const void *extra, size_t extra_len)
 {
 	struct cir_xfer *x = start_common(fd);
 	unsigned long long sz = 0;
 
 	if (x == NULL)
 		return -1;
+	if (!std_header_ok(ctype) || !std_header_ok(disp) ||
+	    !std_header_ok(cache) || !std_header_ok(enc) ||
+	    extra_len > 8192 || (extra_len > 0 && extra == NULL)) {
+		x->used = 0;
+		return -1;
+	}
 	if (copy_name(x->bucket, sizeof x->bucket, bucket) != 0 ||
 	    copy_name(x->key, sizeof x->key, key) != 0) {
 		x->used = 0;
 		return -1;
+	}
+	if (ctype != NULL)
+		snprintf(x->ctype, sizeof x->ctype, "%s", ctype);
+	if (disp != NULL)
+		snprintf(x->cdisp, sizeof x->cdisp, "%s", disp);
+	if (cache != NULL)
+		snprintf(x->ccache, sizeof x->ccache, "%s", cache);
+	if (enc != NULL)
+		snprintf(x->cenc, sizeof x->cenc, "%s", enc);
+	if (extra_len > 0) {
+		x->uextra = malloc(extra_len);
+		if (x->uextra == NULL) {
+			x->used = 0;
+			return -1;
+		}
+		memcpy(x->uextra, extra, extra_len);
+		x->uextra_len = extra_len;
 	}
 	if (size_str != NULL && size_str[0] != '\0')
 		sz = strtoull(size_str, NULL, 10);
@@ -1489,6 +1657,8 @@ stash_circuit_start_put(int fd, const char *bucket, const char *key,
 	}
 	x->dg = stash_digest_new();
 	if (x->dg == NULL) {
+		free(x->uextra);
+		x->uextra = NULL;
 		x->used = 0;
 		return -1;
 	}

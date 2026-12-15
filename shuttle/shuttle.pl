@@ -64,7 +64,9 @@ for my $d (split /:/, $data_dir) {
     Stash::unveil($d, "rwc") == 0 or die "shuttle: unveil $d: $!";
 }
 Stash::unveil() == 0 or die "shuttle: unveil lock: $!";
-Stash::pledge("stdio rpath wpath cpath recvfd") == 0
+# flock: SQLite takes its database lock with fcntl. Without this
+# promise that call aborts the process.
+Stash::pledge("stdio rpath wpath cpath flock recvfd") == 0
     or die "shuttle: pledge: $!";
 $IB->send(Stash::MSG_ACK, "R\0shuttle") == 1 or die "shuttle: ready: $!\n";
 

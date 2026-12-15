@@ -581,11 +581,22 @@ static XS(xs_head)
 		snprintf(hex + hl, sizeof hex - hl, "-%u",
 		    (unsigned)meta.etag[16] | ((unsigned)meta.etag[17] << 8));
 	}
-	EXTEND(SP, 3);
-	ST(0) = sv_2mortal(newSVuv((UV)meta.size));
-	ST(1) = sv_2mortal(newSVuv((UV)meta.mtime));
-	ST(2) = sv_2mortal(newSVpv(hex, 0));
-	XSRETURN(3);
+	{
+		char http[12288];
+		int hr = stash_object_http(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+		    http, sizeof http);
+
+		if (hr == STASH_ERR_CRC)
+			XSRETURN_EMPTY;
+		if (hr != STASH_OK)
+			http[0] = '\0';
+		EXTEND(SP, 4);
+		ST(0) = sv_2mortal(newSVuv((UV)meta.size));
+		ST(1) = sv_2mortal(newSVuv((UV)meta.mtime));
+		ST(2) = sv_2mortal(newSVpv(hex, 0));
+		ST(3) = sv_2mortal(newSVpv(http, 0));
+		XSRETURN(4);
+	}
 }
 
 static XS(xs_get)
@@ -643,12 +654,27 @@ static XS(xs_copy_object)
 	char hex[48];
 	int rc;
 
-	if (items != 4)
+	if (items != 4 && items != 10)
 		croak("Usage: Stash::copy_object(dst_bucket, dst_key, "
-		    "src_bucket, src_key)");
+		    "src_bucket, src_key[, replace, ctype, disp, cache, enc, extra])");
 	memset(&meta, 0, sizeof meta);
-	rc = stash_copy_object(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
-	    SvPV_nolen(ST(2)), SvPV_nolen(ST(3)), &meta);
+	if (items == 10) {
+		STRLEN elen = 0;
+		const void *extra = NULL;
+
+		if (SvOK(ST(9)))
+			extra = SvPV(ST(9), elen);
+		rc = stash_copy_replace(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+		    SvPV_nolen(ST(2)), SvPV_nolen(ST(3)), &meta, SvTRUE(ST(4)),
+		    SvOK(ST(5)) ? SvPV_nolen(ST(5)) : "",
+		    SvOK(ST(6)) ? SvPV_nolen(ST(6)) : "",
+		    SvOK(ST(7)) ? SvPV_nolen(ST(7)) : "",
+		    SvOK(ST(8)) ? SvPV_nolen(ST(8)) : "",
+		    extra, (size_t)elen);
+	} else {
+		rc = stash_copy_object(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+		    SvPV_nolen(ST(2)), SvPV_nolen(ST(3)), &meta);
+	}
 	hex[0] = '\0';
 	if (rc == STASH_OK)
 		etag_text(&meta, hex, sizeof hex);
@@ -1018,15 +1044,94 @@ static XS(xs_circuit_start_put)
 	dXSARGS;
 	int id;
 
-	if (items != 8)
+	if (items < 8 || items > 14)
 		croak("Usage: Stash::circuit_start_put(fd, bucket, key, size, "
-		    "chunked, len_known, payload_hash, trailer)");
-	id = stash_circuit_start_put((int)SvIV(ST(0)), SvPV_nolen(ST(1)),
-	    SvPV_nolen(ST(2)), SvOK(ST(3)) ? SvPV_nolen(ST(3)) : "0",
-	    SvTRUE(ST(4)), SvTRUE(ST(5)),
-	    SvOK(ST(6)) ? SvPV_nolen(ST(6)) : "",
-	    SvOK(ST(7)) ? SvPV_nolen(ST(7)) : "");
+		    "chunked, len_known, payload_hash, trailer"
+		    "[, ctype, disp, cache, enc, extra])");
+	{
+		STRLEN elen = 0;
+		const void *extra = NULL;
+		const char *ctype = "", *disp = "", *cache = "", *enc = "";
+
+		if (items > 8 && SvOK(ST(8)))
+			ctype = SvPV_nolen(ST(8));
+		if (items > 9 && SvOK(ST(9)))
+			disp = SvPV_nolen(ST(9));
+		if (items > 10 && SvOK(ST(10)))
+			cache = SvPV_nolen(ST(10));
+		if (items > 11 && SvOK(ST(11)))
+			enc = SvPV_nolen(ST(11));
+		if (items > 12 && SvOK(ST(12)))
+			extra = SvPV(ST(12), elen);
+		id = stash_circuit_start_put((int)SvIV(ST(0)), SvPV_nolen(ST(1)),
+		    SvPV_nolen(ST(2)), SvOK(ST(3)) ? SvPV_nolen(ST(3)) : "0",
+		    SvTRUE(ST(4)), SvTRUE(ST(5)),
+		    SvOK(ST(6)) ? SvPV_nolen(ST(6)) : "",
+		    SvOK(ST(7)) ? SvPV_nolen(ST(7)) : "",
+		    ctype, disp, cache, enc, extra, (size_t)elen);
+	}
 	XSRETURN_IV(id);
+}
+
+static XS(xs_pack_user_meta)
+{
+	dXSARGS;
+	const char *names[32], *values[32];
+	unsigned char buf[8192];
+	size_t len = 0;
+	int n, i, rc;
+
+	if ((items % 2) != 0)
+		croak("Usage: Stash::pack_user_meta(name, value, ...)");
+	n = items / 2;
+	if (n > 32) {
+		EXTEND(SP, 2);
+		ST(0) = sv_2mortal(newSViv(-1));
+		ST(1) = sv_2mortal(newSVpvn("", 0));
+		XSRETURN(2);
+	}
+	for (i = 0; i < n; i++) {
+		names[i] = SvPV_nolen(ST(i * 2));
+		values[i] = SvPV_nolen(ST(i * 2 + 1));
+	}
+	rc = stash_user_meta_pack(buf, sizeof buf, &len,
+	    n > 0 ? names : NULL, n > 0 ? values : NULL, n);
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSViv(rc == 0 ? 0 : -1));
+	ST(1) = sv_2mortal(newSVpvn((const char *)buf, rc == 0 ? len : 0));
+	XSRETURN(2);
+}
+
+static XS(xs_object_move)
+{
+	dXSARGS;
+
+	if (items != 4)
+		croak("Usage: Stash::object_move(src_bucket, src_key, "
+		    "dst_bucket, dst_key)");
+	XSRETURN_IV(stash_object_move(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)), SvPV_nolen(ST(3))));
+}
+
+static XS(xs_convert_one)
+{
+	dXSARGS;
+	PERL_UNUSED_VAR(items);
+	XSRETURN_IV(stash_convert_one());
+}
+
+static XS(xs_test_write_legacy)
+{
+	dXSARGS;
+	STRLEN len = 0;
+	const void *data = "";
+
+	if (items != 3)
+		croak("Usage: Stash::test_write_legacy(bucket, key, bytes)");
+	if (SvOK(ST(2)))
+		data = SvPV(ST(2), len);
+	XSRETURN_IV(stash_test_write_legacy(SvPV_nolen(ST(0)),
+	    SvPV_nolen(ST(1)), data, (size_t)len));
 }
 
 static XS(xs_circuit_start_get)
@@ -1128,6 +1233,10 @@ XS(boot_Stash)
 	newXS("Stash::circuit_shuttle_once", xs_circuit_shuttle_once, __FILE__);
 	newXS("Stash::circuit_shuttle_queued", xs_circuit_shuttle_queued, __FILE__);
 	newXS("Stash::circuit_start_put", xs_circuit_start_put, __FILE__);
+	newXS("Stash::pack_user_meta", xs_pack_user_meta, __FILE__);
+	newXS("Stash::object_move", xs_object_move, __FILE__);
+	newXS("Stash::convert_one", xs_convert_one, __FILE__);
+	newXS("Stash::test_write_legacy", xs_test_write_legacy, __FILE__);
 	newXS("Stash::circuit_start_get", xs_circuit_start_get, __FILE__);
 	newXS("Stash::circuit_pump", xs_circuit_pump, __FILE__);
 	newXS("Stash::circuit_tick", xs_circuit_tick, __FILE__);

@@ -451,7 +451,8 @@ int main() {
 }
 TESTEOF
 
-cc -I./libstash -o test_libstash test_libstash.c libstash/obj/libstash.a -lcrypto
+cc -I./libstash -I/usr/local/include -o test_libstash test_libstash.c \
+    libstash/obj/libstash.a -L/usr/local/lib -lsqlite3 -lcrypto -lpthread
 ./test_libstash
 rm -f test_libstash test_libstash.c
 

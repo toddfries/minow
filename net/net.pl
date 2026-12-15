@@ -657,6 +657,33 @@ sub want_circuit {
     return 1;
 }
 
+# 1 and the five stored fields, or 0 when the headers are over the
+# catalog cap (8 KiB, 32 names, 127 bytes for each standard field).
+# aws-chunked is a transfer coding and is not stored.
+sub stored_user_headers {
+    my ($h) = @_;
+    my $ct = $h->{"content-type"} // "";
+    my $cd = $h->{"content-disposition"} // "";
+    my $cc = $h->{"cache-control"} // "";
+    my $ce = $h->{"content-encoding"} // "";
+    $ce = "" if lc($ce) eq "aws-chunked";
+    for my $s ($ct, $cd, $cc, $ce) {
+        return (0) if length($s) > 127 || $s =~ /[\r\n]/;
+    }
+    my @pairs;
+    for my $k (sort keys %$h) {
+        next unless $k =~ /\Ax-amz-meta-(.+)\z/;
+        my $name = $1;
+        my $val = $h->{$k} // "";
+        return (0) if $name eq "" || length($name) > 256 || $name =~ /[\r\n:]/;
+        return (0) if $val =~ /[\r\n]/;
+        push @pairs, $name, $val;
+    }
+    my ($rc, $blob) = Stash::pack_user_meta(@pairs);
+    return (0) if !defined $rc || $rc != 0;
+    return (1, $ct, $cd, $cc, $ce, defined $blob ? $blob : "");
+}
+
 sub put_framing {
     my ($pend) = @_;
     my $h = $pend->{headers};
@@ -789,10 +816,19 @@ sub circuit_ctrl {
                 $pend->{key}, $pend->{headers}{range} // "");
         } else {
             my ($size, $chunked, $known) = put_framing($pend);
+            my @uh = stored_user_headers($pend->{headers});
+            if (!$uh[0]) {
+                send_error($sock, 400, "Bad Request");
+                finish_client($pend->{sel}, $sock);
+                $IB->send(Stash::MSG_CIRCUIT,
+                    join("\0", "OFF", $cid, $reqno), -1);
+                return;
+            }
             $id = Stash::circuit_start_put(fileno($sock), $pend->{bucket},
                 $pend->{key}, $size, $chunked, $known,
                 $pend->{headers}{"x-amz-content-sha256"} // "",
-                $pend->{headers}{"x-amz-trailer"} // "");
+                $pend->{headers}{"x-amz-trailer"} // "",
+                $uh[1], $uh[2], $uh[3], $uh[4], $uh[5]);
         }
         if (!defined $id || $id < 0) {
             send_error($sock, 503, "Service Unavailable");
