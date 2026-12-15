@@ -73,12 +73,13 @@ perl -MDigest::MD5 -e '
 use strict;
 my ($d0, $d1) = @ARGV;
 for my $disk ($d0, $d1) {
-    mkdir "$disk/old" or die $!;
+    mkdir "$disk/buckets" or die $!;
+    mkdir "$disk/buckets/old" or die $!;
 }
 for my $i (0 .. 39) {
     my $body = "legacy-$i\n";
     my $key = "n$i";
-    my $path = "$d0/old/$key";
+    my $path = "$d0/buckets/old/$key";
     open my $f, ">:raw", $path or die $!;
     print $f $body;
     close $f;
@@ -114,8 +115,8 @@ start_objd() {
 
 start_objd
 # Catalog files exist before the background conversion finishes.
-[ -f "$D0/old.db" ] || fail "disk 0 has no old.db at listen"
-[ -f "$D1/old.db" ] || fail "disk 1 has no old.db at listen"
+[ -f "$D0/dbs/old.db" ] || fail "disk 0 has no old.db at listen"
+[ -f "$D1/dbs/old.db" ] || fail "disk 1 has no old.db at listen"
 left=$(find "$D0" "$D1" -name '*.meta' | wc -l | tr -d ' ')
 echo "legacy .meta still present at listen: $left"
 
@@ -176,7 +177,7 @@ cmp "$WORK/body.out" "$WORK/leg0" || fail "converted bytes differ"
 perl - "$D0" "$D1" <<'PY' || fail "converted object is not v2 on both disks"
 use Digest::SHA qw(sha1_hex);
 my ($d0, $d1) = @ARGV;
-for my $p ("$d0/old/n0", "$d1/old/n0") {
+for my $p ("$d0/buckets/old/n0", "$d1/buckets/old/n0") {
     open my $f, "<:raw", $p or die "open $p: $!";
     my $h; read $f, $h, 92; local $/; my $pay = <$f> // "";
     die "short $p" if length($h) != 92;
@@ -195,13 +196,13 @@ c=$(code PUT /cat "$WORK/empty")
 [ "$c" = "200" ] || fail "mkbucket cat: $c"
 c=$(code PUT /cat/hello.txt "$WORK/hello")
 [ "$c" = "200" ] || fail "put hello: $c"
-[ ! -e "$D0/cat/hello.txt.meta" ] && [ ! -e "$D1/cat/hello.txt.meta" ] \
+[ ! -e "$D0/buckets/cat/hello.txt.meta" ] && [ ! -e "$D1/buckets/cat/hello.txt.meta" ] \
     || fail "new put wrote .meta"
 perl - "$D0" "$D1" <<'PY' || fail "put hello is not a checked v2 object"
 use Digest::SHA qw(sha1_hex);
 my ($d0, $d1) = @ARGV;
 my @h;
-for my $p ("$d0/cat/hello.txt", "$d1/cat/hello.txt") {
+for my $p ("$d0/buckets/cat/hello.txt", "$d1/buckets/cat/hello.txt") {
     open my $f, "<:raw", $p or die "open $p";
     my $hdr; read $f, $hdr, 92; local $/; my $pay = <$f> // "";
     die "payload" if $pay ne "hello world";
@@ -210,7 +211,7 @@ for my $p ("$d0/cat/hello.txt", "$d1/cat/hello.txt") {
     die "hdr" if substr($hdr, 52, 40) ne sha1_hex($blank);
 }
 PY
-for db in "$D0/cat.db" "$D1/cat.db"; do
+for db in "$D0/dbs/cat.db" "$D1/dbs/cat.db"; do
     got=$(sqlite3 "$db" "SELECT k FROM obj WHERE k='hello.txt'")
     [ "$got" = "hello.txt" ] || fail "row missing in $db"
 done
@@ -226,17 +227,26 @@ echo "ok: key .catalog.sqlite"
 c=$(code PUT /photos "$WORK/empty")
 [ "$c" = "200" ] || fail "mkbucket photos: $c"
 c=$(code PUT /photos.db "$WORK/empty")
-[ "$c" = "400" ] || fail "bucket photos.db should be refused: $c"
-[ -f "$D0/photos.db" ] && [ ! -d "$D0/photos.db" ] || fail "photos.db is not the catalog file"
-c=$(code DELETE /photos)
-[ "$c" = "204" ] || fail "rm photos: $c"
-c=$(code PUT /photos.db "$WORK/empty")
-[ "$c" = "200" ] || fail "mkbucket photos.db alone: $c"
-c=$(code PUT /photos "$WORK/empty")
-[ "$c" = "400" ] || fail "bucket photos should be refused: $c"
-c=$(code DELETE /photos.db)
-[ "$c" = "204" ] || fail "rm photos.db: $c"
-echo "ok: bucket name clash photos / photos.db"
+[ "$c" = "200" ] || fail "mkbucket photos.db: $c"
+printf 'plain' > "$WORK/plain"
+printf 'dotted' > "$WORK/dotted"
+c=$(code PUT /photos/a "$WORK/plain")
+[ "$c" = "200" ] || fail "put photos/a: $c"
+c=$(code PUT /photos.db/a "$WORK/dotted")
+[ "$c" = "200" ] || fail "put photos.db/a: $c"
+c=$(code GET /photos/a)
+[ "$c" = "200" ] || fail "get photos/a: $c"
+cmp "$WORK/body.out" "$WORK/plain" || fail "photos bytes"
+c=$(code GET /photos.db/a)
+[ "$c" = "200" ] || fail "get photos.db/a: $c"
+cmp "$WORK/body.out" "$WORK/dotted" || fail "photos.db bytes"
+[ -f "$D0/dbs/photos.db" ] && [ -f "$D0/dbs/photos.db.db" ] \
+    || fail "catalog files"
+[ -f "$D0/buckets/photos/a" ] && [ -f "$D0/buckets/photos.db/a" ] \
+    || fail "bucket directories"
+[ -f "$D1/dbs/photos.db" ] && [ -f "$D1/buckets/photos.db/a" ] \
+    || fail "mirror layout"
+echo "ok: bucket photos and bucket photos.db both store objects"
 
 SIGN_HEADERS="$(printf '%s\n%s' 'content-type:text/plain' 'x-amz-meta-color:blue')"
 c=$(code PUT /cat/typed "$WORK/hello" \
@@ -266,8 +276,8 @@ while [ "$i" -lt 33 ]; do
 done
 c=$(code PUT /cat/toobig "$WORK/hello" "$@")
 [ "$c" = "400" ] || fail "over-cap meta: $c"
-[ ! -e "$D0/cat/toobig" ] && [ ! -e "$D1/cat/toobig" ] || fail "over-cap stored a file"
-got=$(sqlite3 "$D0/cat.db" "SELECT COUNT(*) FROM obj WHERE k='toobig'")
+[ ! -e "$D0/buckets/cat/toobig" ] && [ ! -e "$D1/buckets/cat/toobig" ] || fail "over-cap stored a file"
+got=$(sqlite3 "$D0/dbs/cat.db" "SELECT COUNT(*) FROM obj WHERE k='toobig'")
 [ "$got" = "0" ] || fail "over-cap stored a row"
 echo "ok: over-cap metadata is 400 and stores nothing"
 
@@ -290,7 +300,7 @@ use Digest::SHA qw(sha1_hex);
 my ($d0, $d1) = @ARGV;
 for my $key ("src", "inside") {
     for my $disk ($d0, $d1) {
-        my $p = "$disk/mova/$key";
+        my $p = "$disk/buckets/mova/$key";
         next unless -f $p;
         open my $f, "<:raw", $p or die $!;
         my $h; read $f, $h, 92; local $/; my $pay = <$f> // "";
@@ -354,7 +364,7 @@ for my $rel (keys %rel) {
     my @want = @{$old{$name} || []};
     die "no recorded hash for $name" unless @want;
     for my $disk ($d0, $d1) {
-        my $p = "$disk/$rel";
+        my $p = "$disk/buckets/$rel";
         die "missing $p" unless -f $p;
         open my $f, "<:raw", $p or die $!;
         my $h; read $f, $h, 92; local $/; my $pay = <$f> // "";
@@ -368,8 +378,8 @@ for my $rel (keys %rel) {
     }
 }
 for my $disk ($d0, $d1) {
-    die "src remains" if -e "$disk/mova/src";
-    die "inside remains" if -e "$disk/mova/inside";
+    die "src remains" if -e "$disk/buckets/mova/src";
+    die "inside remains" if -e "$disk/buckets/mova/inside";
 }
 PY
 echo "ok: move across buckets and inside one bucket"
@@ -381,10 +391,10 @@ c=$(code PUT /cat/fuzz "$WORK/fuzz")
 [ "$c" = "200" ] || fail "put fuzz: $c"
 c=$(code PUT /cat/clean "$WORK/clean")
 [ "$c" = "200" ] || fail "put clean: $c"
-cp "$D0/cat/fuzz" "$WORK/fuzz0"
-cp "$D1/cat/fuzz" "$WORK/fuzz1"
-row0=$(sqlite3 "$D0/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
-row1=$(sqlite3 "$D1/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
+cp "$D0/buckets/cat/fuzz" "$WORK/fuzz0"
+cp "$D1/buckets/cat/fuzz" "$WORK/fuzz1"
+row0=$(sqlite3 "$D0/dbs/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
+row1=$(sqlite3 "$D1/dbs/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
 flip() {
     perl -e '
         my ($p, $off) = @ARGV;
@@ -396,8 +406,8 @@ flip() {
     ' "$1" "$2"
 }
 restore_fuzz() {
-    cp "$WORK/fuzz0" "$D0/cat/fuzz"
-    cp "$WORK/fuzz1" "$D1/cat/fuzz"
+    cp "$WORK/fuzz0" "$D0/buckets/cat/fuzz"
+    cp "$WORK/fuzz1" "$D1/buckets/cat/fuzz"
 }
 not_served() {
     c=$(code GET /cat/fuzz)
@@ -407,35 +417,35 @@ not_served() {
     c=$(code GET /cat/clean)
     [ "$c" = "200" ] || fail "clean GET during $1: $c"
     cmp "$WORK/body.out" "$WORK/clean" || fail "clean bytes during $1"
-    a=$(sqlite3 "$D0/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
-    b=$(sqlite3 "$D1/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
+    a=$(sqlite3 "$D0/dbs/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
+    b=$(sqlite3 "$D1/dbs/cat.db" "SELECT k,size,obj_sha1 FROM obj WHERE k='fuzz'")
     [ "$a" = "$row0" ] && [ "$b" = "$row1" ] || fail "catalog row changed on $1"
     restore_fuzz
 }
-flip "$D0/cat/fuzz" 92
-flip "$D1/cat/fuzz" 92
+flip "$D0/buckets/cat/fuzz" 92
+flip "$D1/buckets/cat/fuzz" 92
 not_served "payload bit"
-flip "$D0/cat/fuzz" 12
-flip "$D1/cat/fuzz" 12
+flip "$D0/buckets/cat/fuzz" 12
+flip "$D1/buckets/cat/fuzz" 12
 not_served "file-data hash"
-flip "$D0/cat/fuzz" 52
-flip "$D1/cat/fuzz" 52
+flip "$D0/buckets/cat/fuzz" 52
+flip "$D1/buckets/cat/fuzz" 52
 not_served "header hash"
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; seek $f,4,0; print $f "\xff"x8' "$D0/cat/fuzz"
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; seek $f,4,0; print $f "\xff"x8' "$D1/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; seek $f,4,0; print $f "\xff"x8' "$D0/buckets/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; seek $f,4,0; print $f "\xff"x8' "$D1/buckets/cat/fuzz"
 not_served "rowid"
-flip "$D0/cat/fuzz" 0
-flip "$D1/cat/fuzz" 0
+flip "$D0/buckets/cat/fuzz" 0
+flip "$D1/buckets/cat/fuzz" 0
 not_served "magic"
-flip "$D0/cat/fuzz" 2
-flip "$D1/cat/fuzz" 2
+flip "$D0/buckets/cat/fuzz" 2
+flip "$D1/buckets/cat/fuzz" 2
 not_served "version"
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,40 or die' "$D0/cat/fuzz"
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,40 or die' "$D1/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,40 or die' "$D0/buckets/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,40 or die' "$D1/buckets/cat/fuzz"
 not_served "truncated header"
 restore_fuzz
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,100 or die' "$D0/cat/fuzz"
-perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,100 or die' "$D1/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,100 or die' "$D0/buckets/cat/fuzz"
+perl -e 'open my $f,"+<:raw",$ARGV[0] or die; truncate $f,100 or die' "$D1/buckets/cat/fuzz"
 not_served "truncated payload"
 printf 'replaced' > "$WORK/repl"
 c=$(code PUT /cat/fuzz "$WORK/repl")

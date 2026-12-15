@@ -144,7 +144,7 @@ expect 200 "PUT /keep"
 code=$(curl -sS -m 5 -o "$WORK/out" -w "%{http_code}" -X DELETE \
     "http://$HOST/keep") || fail "curl failed"
 expect 403 "unsigned DELETE /keep"
-[ -d "$D0/keep" ] || fail "unsigned DELETE removed the bucket"
+[ -d "$D0/buckets/keep" ] || fail "unsigned DELETE removed the bucket"
 
 # 2. Other methods on the service root stay 501.
 for m in PUT POST DELETE; do
@@ -173,10 +173,10 @@ grep -q '<CreationDate>[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0
     || fail "CreationDate format"
 
 # 4. DeleteBucket on an empty bucket: 204, gone from both disks.
-[ -d "$D1/alpha" ] || fail "PUT /alpha did not create the mirror copy"
+[ -d "$D1/buckets/alpha" ] || fail "PUT /alpha did not create the mirror copy"
 req DELETE /alpha
 expect 204 "DELETE /alpha"
-[ ! -e "$D0/alpha" ] && [ ! -e "$D1/alpha" ] || fail "alpha left on a disk"
+[ ! -e "$D0/buckets/alpha" ] && [ ! -e "$D1/buckets/alpha" ] || fail "alpha left on a disk"
 req DELETE /alpha
 expect 404 "DELETE /alpha again"
 grep -q '<Code>NoSuchBucket</Code>' "$WORK/out" || fail "404 without NoSuchBucket"
@@ -187,11 +187,11 @@ expect 200 "PUT /keep/obj.txt"
 req DELETE /keep
 expect 409 "DELETE /keep with object"
 grep -q '<Code>BucketNotEmpty</Code>' "$WORK/out" || fail "409 without BucketNotEmpty"
-[ -f "$D0/keep/obj.txt" ] || fail "409 removed the object"
+[ -f "$D0/buckets/keep/obj.txt" ] || fail "409 removed the object"
 
 # 6. Object only on the mirror still counts.
-rm -f "$D0/keep/obj.txt" "$D0/keep/obj.txt.meta"
-[ -f "$D1/keep/obj.txt" ] || fail "mirror object missing"
+rm -f "$D0/buckets/keep/obj.txt" "$D0/buckets/keep/obj.txt.meta"
+[ -f "$D1/buckets/keep/obj.txt" ] || fail "mirror object missing"
 req DELETE /keep
 expect 409 "DELETE /keep with mirror-only object"
 req DELETE /keep/obj.txt

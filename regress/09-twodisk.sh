@@ -77,12 +77,12 @@ curl -sf -o /dev/null --max-time 10 -X PUT \
     -H "x-amz-date: $amzdate" \
     -H "x-amz-content-sha256: $payloadhash" \
     --data-binary @/tmp/minow_mirror "http://$HOST/pair/obj.txt"
-test -f "$D0/pair/obj.txt" -o -f "$D1/pair/obj.txt"
+test -f "$D0/buckets/pair/obj.txt" -o -f "$D1/buckets/pair/obj.txt"
 n=0
-test -f "$D0/pair/obj.txt" && n=$((n + 1))
-test -f "$D1/pair/obj.txt" && n=$((n + 1))
+test -f "$D0/buckets/pair/obj.txt" && n=$((n + 1))
+test -f "$D1/buckets/pair/obj.txt" && n=$((n + 1))
 test "$n" -eq 2
-rm -f "$D0/pair/obj.txt" "$D0/pair/obj.txt.meta"
+rm -f "$D0/buckets/pair/obj.txt" "$D0/buckets/pair/obj.txt.meta"
 eval "$(perl regress/sigv4-sign.pl GET /pair/obj.txt "$HOST")"
 got=$(curl -sf --max-time 10 \
     -H "Authorization: $authorization" \

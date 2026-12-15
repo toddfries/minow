@@ -35,17 +35,6 @@
 static unsigned pub_seq;
 
 static int
-path_join(char *buf, size_t n, const char *fmt, const char *a, const char *b,
-    const char *c)
-{
-	int k = c ? snprintf(buf, n, fmt, a, b, c) : snprintf(buf, n, fmt, a, b);
-
-	if (k < 0 || (size_t)k >= n)
-		return -1;
-	return 0;
-}
-
-static int
 copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 {
 	unsigned char buf[65536];
@@ -95,7 +84,7 @@ open_db(const char *disk, const char *bucket, stash_catalog **out)
 {
 	char path[1100];
 
-	if (path_join(path, sizeof path, "%s/%s.db", disk, bucket, NULL) != 0)
+	if (stash_catalog_path(path, sizeof path, disk, bucket) != 0)
 		return STASH_ERR_INVAL;
 	if (stash_catalog_open(path, out) != 0)
 		return STASH_ERR_IO;
@@ -154,7 +143,7 @@ publish_disk(const char *disk, const char *bucket, const char *key,
 	int fd = -1, rc = STASH_ERR_IO;
 	char sha[41];
 
-	if (path_join(obj, sizeof obj, "%s/%s/%s", disk, bucket, key) != 0)
+	if (stash_object_path(obj, sizeof obj, disk, bucket, key) != 0)
 		return STASH_ERR_INVAL;
 	if (stash_mkdir_for(obj) != 0)
 		return STASH_ERR_IO;
@@ -218,7 +207,7 @@ publish_disk(const char *disk, const char *bucket, const char *key,
 		goto out;
 	stash_catalog_close(cat);
 	cat = NULL;
-	if (path_join(dbp, sizeof dbp, "%s/%s.db", disk, bucket, NULL) == 0)
+	if (stash_catalog_path(dbp, sizeof dbp, disk, bucket) == 0)
 		stash_fs_trace("catalog", dbp, NULL);
 	if (stash_test_rename_delay() > 0)
 		usleep(stash_test_rename_delay() * 1000);
@@ -269,8 +258,7 @@ stash_publish(const char *bucket, const char *key, int fd,
 			return rc;
 		}
 		if (i + 1 < nd) {
-			if (path_join(path, sizeof path, "%s/%s/%s", disk,
-			    bucket, key) != 0)
+			if (stash_object_path(path, sizeof path, disk, bucket, key) != 0)
 				return STASH_ERR_INVAL;
 			if (opened >= 0)
 				close(opened);
@@ -292,7 +280,7 @@ unlink_obj(const char *disk, const char *bucket, const char *key)
 	char obj[1024];
 	stash_catalog *cat = NULL;
 
-	if (path_join(obj, sizeof obj, "%s/%s/%s", disk, bucket, key) != 0)
+	if (stash_object_path(obj, sizeof obj, disk, bucket, key) != 0)
 		return STASH_ERR_INVAL;
 	if (unlink(obj) != 0 && errno != ENOENT)
 		return STASH_ERR_IO;
@@ -408,9 +396,14 @@ stash_catalog_boot(void)
 		nd = 1;
 	for (i = 0; i < nd; i++) {
 		const char *disk = stash_disk(i);
-		DIR *dir = opendir(disk);
+		char root[1100];
+		DIR *dir;
 		struct dirent *ent;
 
+		if (snprintf(root, sizeof root, "%s/buckets", disk) >=
+		    (int)sizeof root)
+			return STASH_ERR_IO;
+		dir = opendir(root);
 		if (dir == NULL)
 			continue;
 		while ((ent = readdir(dir)) != NULL) {
@@ -419,13 +412,12 @@ stash_catalog_boot(void)
 
 			if (ent->d_name[0] == '.')
 				continue;
-			if (snprintf(path, sizeof path, "%s/%s", disk,
+			if (snprintf(path, sizeof path, "%s/%s", root,
 			    ent->d_name) >= (int)sizeof path)
 				continue;
 			if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
 				continue;
-			if (snprintf(db, sizeof db, "%s/%s.db", disk,
-			    ent->d_name) >= (int)sizeof db)
+			if (stash_catalog_path(db, sizeof db, disk, ent->d_name) != 0)
 				continue;
 			if (lstat(db, &st) == 0)
 				continue;
@@ -501,7 +493,11 @@ convert_meta(const char *meta_path)
 			size_t dl = strlen(disk);
 			if (strncmp(obj, disk, dl) == 0 && obj[dl] == '/') {
 				const char *rest = obj + dl + 1;
-				const char *ks = strchr(rest, '/');
+				const char *ks;
+				if (strncmp(rest, "buckets/", 8) != 0)
+					break;
+				rest += 8;
+				ks = strchr(rest, '/');
 				if (ks == NULL || (size_t)(ks - rest) >= sizeof bucket)
 					break;
 				memcpy(bucket, rest, (size_t)(ks - rest));
@@ -529,8 +525,14 @@ convert_meta(const char *meta_path)
 		int i;
 		for (i = 0; i < stash_ndisks(); i++) {
 			char alt[1200];
-			snprintf(alt, sizeof alt, "%s/%s/%s.meta",
-			    stash_disk(i), bucket, key);
+			if (stash_object_path(alt, sizeof alt, stash_disk(i),
+			    bucket, key) != 0)
+				continue;
+			{
+				size_t al = strlen(alt);
+				if (al + 5 < sizeof alt)
+					memcpy(alt + al, ".meta", 6);
+			}
 			unlink(alt);
 		}
 	}
@@ -586,9 +588,14 @@ stash_convert_one(void)
 	int i, did = 0;
 
 	for (i = 0; i < stash_ndisks() && !did; i++) {
-		DIR *d = opendir(stash_disk(i));
+		char root[1100];
+		DIR *d;
 		struct dirent *ent;
 
+		if (snprintf(root, sizeof root, "%s/buckets", stash_disk(i)) >=
+		    (int)sizeof root)
+			continue;
+		d = opendir(root);
 		if (d == NULL)
 			continue;
 		while ((ent = readdir(d)) != NULL && !did) {
@@ -597,8 +604,7 @@ stash_convert_one(void)
 
 			if (ent->d_name[0] == '.')
 				continue;
-			snprintf(path, sizeof path, "%s/%s", stash_disk(i),
-			    ent->d_name);
+			snprintf(path, sizeof path, "%s/%s", root, ent->d_name);
 			if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode))
 				walk_meta(path, &did);
 		}
@@ -808,8 +814,7 @@ stash_object_http(const char *bucket, const char *key, char *out, size_t outcap)
 
 		if (strncmp(path, disk, dl) != 0 || path[dl] != '/')
 			continue;
-		if (snprintf(db, sizeof db, "%s/%s.db", disk, bucket) >=
-		    (int)sizeof db)
+		if (stash_catalog_path(db, sizeof db, disk, bucket) != 0)
 			return STASH_ERR_IO;
 		if (stash_catalog_open(db, &cat) != 0)
 			return STASH_OK;
@@ -837,7 +842,7 @@ stash_test_write_legacy(const char *bucket, const char *key,
 	int fd, mfd, d;
 
 	d = stash_disk_index(key);
-	if (path_join(obj, sizeof obj, "%s/%s/%s", stash_disk(d), bucket, key) != 0)
+	if (stash_object_path(obj, sizeof obj, stash_disk(d), bucket, key) != 0)
 		return STASH_ERR_INVAL;
 	if (stash_mkdir_for(obj) != 0)
 		return STASH_ERR_IO;

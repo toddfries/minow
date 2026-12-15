@@ -450,11 +450,11 @@ sub bucket_name_ok {
 
 # GET / : ListBuckets. Only the primary disk is read; objects are
 # mirrored, so a bucket that exists only on the second disk is not a
-# bucket we serve from the primary. Dot entries (.multipart and other
-# internal dirs) and anything that is not a directory are skipped.
+# bucket we serve from the primary. Names come from <disk>/buckets.
+# Dot entries and anything that is not a directory are skipped.
 sub do_list_buckets {
     my ($cfd) = @_;
-    my $root = primary_disk($data_dir);
+    my $root = primary_disk($data_dir) . "/buckets";
     my @buckets;
     my $dh;
     if (!opendir($dh, $root)) {

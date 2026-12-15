@@ -449,11 +449,9 @@ stash_http_list_v(int fd, const char *bucket, const char *prefix,
 		disks = 1;
 	for (d = 0; d < disks; d++) {
 		const char *root = stash_disk(d);
-		int pn;
 		if (root == NULL)
 			continue;
-		pn = snprintf(dirpath, sizeof dirpath, "%s/%s", root, bucket);
-		if (pn < 0 || (size_t)pn >= sizeof dirpath)
+		if (stash_bucket_path(dirpath, sizeof dirpath, root, bucket) != 0)
 			continue;
 		if (walk_dir(dirpath, "", prefix, delimiter, &items, &n, &cap) != 0) {
 			for (i = 0; i < n; i++)

@@ -101,7 +101,7 @@ code=$(http "$WORK/fake.out" -X PUT \
     "http://$HOST/sigv4/fake.txt")
 echo "fake-header $code"
 [ "$code" = "403" ] || fail "fake header status $code"
-if [ -e "$DATA/sigv4/fake.txt" ]; then
+if [ -e "$DATA/buckets/sigv4/fake.txt" ]; then
     fail "fake header wrote an object"
 fi
 
@@ -117,7 +117,7 @@ code=$(http "$WORK/put.out" -X PUT \
     "http://$HOST/sigv4/hello.txt")
 echo "signed-put $code"
 [ "$code" = "200" ] || fail "signed PUT status $code"
-perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
+perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
 cmp "$WORK/body" "$WORK/stored" || fail "stored bytes mismatch"
 
 eval "$(perl "$ROOT/regress/sigv4-sign.pl" GET /sigv4/hello.txt "$HOST")"
@@ -149,10 +149,10 @@ code=$(http "$WORK/mut.out" -X PUT \
     "http://$HOST/sigv4/mut.txt")
 echo "mutated-header $code"
 [ "$code" = "403" ] || fail "mutated header status $code"
-if [ -e "$DATA/sigv4/mut.txt" ]; then
+if [ -e "$DATA/buckets/sigv4/mut.txt" ]; then
     fail "mutated header wrote an object"
 fi
-perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
+perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
 cmp "$WORK/body" "$WORK/stored" || fail "hello.txt changed"
 
 # Clock skew: a correct signature for 2013 is still 403, and no file.
@@ -165,7 +165,7 @@ code=$(http "$WORK/old.out" -X PUT \
     "http://$HOST/sigv4/old.txt")
 echo "clock-skew $code"
 [ "$code" = "403" ] || fail "clock skew status $code"
-if [ -e "$DATA/sigv4/old.txt" ]; then
+if [ -e "$DATA/buckets/sigv4/old.txt" ]; then
     fail "skewed request wrote an object"
 fi
 
@@ -179,7 +179,7 @@ code=$(http "$WORK/unk.out" -X PUT \
     "http://$HOST/sigv4/nope.txt")
 echo "unknown-key $code"
 [ "$code" = "403" ] || fail "unknown key status $code"
-if [ -e "$DATA/sigv4/nope.txt" ]; then
+if [ -e "$DATA/buckets/sigv4/nope.txt" ]; then
     fail "unknown key wrote an object"
 fi
 

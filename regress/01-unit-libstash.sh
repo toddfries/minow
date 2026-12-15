@@ -274,7 +274,7 @@ void test_reserved_keys(void) {
     }
 
     /* GET and DELETE of a reserved name that already exists still work. */
-    n = snprintf(path, sizeof path, "%s/b/legacy.meta", dir);
+    n = snprintf(path, sizeof path, "%s/buckets/b/legacy.meta", dir);
     assert(n > 0 && (size_t)n < sizeof path);
     n = snprintf(metap, sizeof metap, "%s.meta", path);
     assert(n > 0 && (size_t)n < sizeof metap);
@@ -353,9 +353,9 @@ void test_rmbucket(void) {
     /* empty bucket on both disks */
     assert(stash_mkbucket("empty") == STASH_OK);
     assert(stash_rmbucket("empty") == STASH_OK);
-    snprintf(p, sizeof p, "%s/d0/empty", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/empty", base);
     assert(!path_exists(p));
-    snprintf(p, sizeof p, "%s/d1/empty", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/empty", base);
     assert(!path_exists(p));
 
     /* missing bucket */
@@ -369,65 +369,65 @@ void test_rmbucket(void) {
     assert(stash_rmbucket("a/b") == STASH_ERR_INVAL);
 
     /* leftover empty directories from a deleted nested key: still empty */
-    snprintf(p, sizeof p, "%s/d0/nested/a/b", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/nested/a/b", base);
     mkpath(p, 1);
-    snprintf(p, sizeof p, "%s/d1/nested/a", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/nested/a", base);
     mkpath(p, 1);
     assert(stash_rmbucket("nested") == STASH_OK);
-    snprintf(p, sizeof p, "%s/d0/nested", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/nested", base);
     assert(!path_exists(p));
 
     /* empty .multipart directory: still empty */
-    snprintf(p, sizeof p, "%s/d0/mpempty/.multipart", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/mpempty/.multipart", base);
     mkpath(p, 1);
     assert(stash_rmbucket("mpempty") == STASH_OK);
 
     /* object on the primary */
-    snprintf(p, sizeof p, "%s/d0/obj/k", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/obj/k", base);
     mkpath(p, 0);
     assert(stash_rmbucket("obj") == STASH_ERR_EXISTS);
-    snprintf(p, sizeof p, "%s/d0/obj/k", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/obj/k", base);
     assert(path_exists(p));
 
     /* object only on the mirror */
-    snprintf(p, sizeof p, "%s/d0/mirror", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/mirror", base);
     mkpath(p, 1);
-    snprintf(p, sizeof p, "%s/d1/mirror/k.meta", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/mirror/k.meta", base);
     mkpath(p, 0);
     assert(stash_rmbucket("mirror") == STASH_ERR_EXISTS);
-    snprintf(p, sizeof p, "%s/d1/mirror/k.meta", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/mirror/k.meta", base);
     assert(path_exists(p));
 
     /* nested object a/b/c */
-    snprintf(p, sizeof p, "%s/d0/deep/a/b/c", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/deep/a/b/c", base);
     mkpath(p, 0);
     assert(stash_rmbucket("deep") == STASH_ERR_EXISTS);
 
     /* in-progress multipart upload with no parts yet */
-    snprintf(p, sizeof p, "%s/d0/mpu/.multipart/upload-1", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/mpu/.multipart/upload-1", base);
     mkpath(p, 1);
     assert(stash_rmbucket("mpu") == STASH_ERR_EXISTS);
-    snprintf(p, sizeof p, "%s/d0/mpu/.multipart/upload-1", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/mpu/.multipart/upload-1", base);
     assert(path_exists(p));
 
     /* symlink inside a bucket counts as content; its target is untouched */
-    snprintf(p, sizeof p, "%s/d0/lnk", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/lnk", base);
     mkpath(p, 1);
-    snprintf(p, sizeof p, "%s/d0/lnk/dangling", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/lnk/dangling", base);
     assert(symlink("/nonexistent-minow-target", p) == 0);
     assert(stash_rmbucket("lnk") == STASH_ERR_EXISTS);
 
     /* bucket path that is a symlink, not a directory: refused */
-    snprintf(p, sizeof p, "%s/d0/sl", base);
+    snprintf(p, sizeof p, "%s/d0/buckets/sl", base);
     assert(symlink(base, p) == 0);
     assert(stash_rmbucket("sl") == STASH_ERR_INVAL);
     assert(path_exists(p));
 
     /* bucket that exists only on the mirror is still a bucket */
-    snprintf(p, sizeof p, "%s/d1/monly", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/monly", base);
     mkpath(p, 1);
     assert(stash_rmbucket("monly") == STASH_OK);
-    snprintf(p, sizeof p, "%s/d1/monly", base);
+    snprintf(p, sizeof p, "%s/d1/buckets/monly", base);
     assert(!path_exists(p));
 
     stash_fini();

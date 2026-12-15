@@ -266,7 +266,7 @@ sub obj_bytes {
     local $/;
     return scalar <$f>;
 }
-my $stored = -f "$data/ck/good.bin" ? obj_bytes("$data/ck/good.bin") : undef;
+my $stored = -f "$data/buckets/ck/good.bin" ? obj_bytes("$data/buckets/ck/good.bin") : undef;
 print "stored=", defined $stored ? length($stored) : "missing",
     " payload=", length($payload), "\n";
 ok(defined $stored && $stored eq $payload, "stored object equals decoded payload");
@@ -278,48 +278,48 @@ $r = req("PUT", "/ck/badcrc.bin", $bad,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
 ok($r->{status} == 400 && $r->{code} eq "BadDigest",
     "bad CRC: $r->{status} $r->{code}");
-ok(!-e "$data/ck/badcrc.bin", "bad CRC stores nothing");
+ok(!-e "$data/buckets/ck/badcrc.bin", "bad CRC stores nothing");
 # overwrite attempt on good.bin
 $r = req("PUT", "/ck/good.bin", $bad,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && obj_bytes("$data/ck/good.bin") eq $payload,
+ok($r->{status} == 400 && obj_bytes("$data/buckets/ck/good.bin") eq $payload,
     "bad CRC leaves existing object intact");
 
 # 3. Truncated chunk (connection ends mid chunk data).
 my $trunc = substr($good, 0, 5000);
 $r = req("PUT", "/ck/trunc.bin", $trunc,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/trunc.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/trunc.bin",
     "truncated chunk: $r->{status} $r->{code}, nothing stored");
 
 # 4. Bad hex size.
 my $badhex = "zz\r\n" . substr($payload, 0, 10) . "\r\n0\r\n\r\n";
 $r = req("PUT", "/ck/badhex.bin", $badhex,
     aws_headers(10, undef), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/badhex.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/badhex.bin",
     "bad hex size: $r->{status} $r->{code}, nothing stored");
 my $bare_lf = "a\n0123456789\n0\n\n";
 $r = req("PUT", "/ck/barelf.bin", $bare_lf, aws_headers(10, undef), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/barelf.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/barelf.bin",
     "bare LF chunk framing: $r->{status}, nothing stored");
 
 # 5. Oversized chunk (declares more than x-amz-decoded-content-length).
 my $over = sprintf("%x\r\n", $plen + 1000) . $payload . "\r\n0\r\n\r\n";
 $r = req("PUT", "/ck/over.bin", $over, aws_headers($plen, undef), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/over.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/over.bin",
     "oversized chunk: $r->{status} $r->{code}, nothing stored");
 
 # 6. Missing trailer (x-amz-trailer declares one, body has none).
 my $notr = chunked_body($payload, 8192, []);
 $r = req("PUT", "/ck/notrailer.bin", $notr,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/notrailer.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/notrailer.bin",
     "missing trailer: $r->{status} $r->{code}, nothing stored");
 
 # 7. Decoded length mismatch.
 $r = req("PUT", "/ck/mismatch.bin", $good,
     aws_headers($plen + 1, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/mismatch.bin",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/mismatch.bin",
     "decoded length mismatch: $r->{status} $r->{code}, nothing stored");
 
 # 8. Signed streaming: clear 400, no hang, nothing stored.
@@ -328,7 +328,7 @@ $r = req("PUT", "/ck/signed.bin", "",
      "Expect: 100-continue"],
     "STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
 ok($r->{status} == 400 && $r->{code} eq "NotImplemented" &&
-    $r->{raw} !~ /100 Continue/ && !-e "$data/ck/signed.bin",
+    $r->{raw} !~ /100 Continue/ && !-e "$data/buckets/ck/signed.bin",
     "signed streaming: $r->{status} $r->{code}");
 
 # 9. Checksum algorithms: verified ones good/bad, others refused by name.
@@ -343,7 +343,7 @@ for my $alg (qw(crc32 crc32c sha1 sha256 sha512 md5)) {
     $r = req("PUT", "/ck/algbad-$alg.bin", $b,
         aws_headers($plen, "x-amz-checksum-$alg"), $STREAM);
     ok($r->{status} == 400 && $r->{code} eq "BadDigest" &&
-        !-e "$data/ck/algbad-$alg.bin",
+        !-e "$data/buckets/ck/algbad-$alg.bin",
         "$alg trailer bad: $r->{status} $r->{code}");
 }
 for my $alg (qw(xxhash64 xxhash3 xxhash128)) {
@@ -352,7 +352,7 @@ for my $alg (qw(xxhash64 xxhash3 xxhash128)) {
     $r = req("PUT", "/ck/unsup-$alg.bin", $b,
         aws_headers($plen, "x-amz-checksum-$alg"), $STREAM);
     ok($r->{status} == 400 && $r->{code} eq "NotImplemented" &&
-        $r->{raw} =~ /\Q$alg\E/ && !-e "$data/ck/unsup-$alg.bin",
+        $r->{raw} =~ /\Q$alg\E/ && !-e "$data/buckets/ck/unsup-$alg.bin",
         "$alg trailer refused by name: $r->{status} $r->{code}");
 }
 
@@ -385,16 +385,16 @@ ok($r->{status} == 200 && $r->{crc} eq $crc_b64,
     "UploadPart aws-chunked good: $r->{status}");
 $r = req("PUT", "/ck/mp.bin?partNumber=1&uploadId=$uid", $bad,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-my $p1 = "$data/ck/.multipart/$uid/1";
+my $p1 = "$data/buckets/ck/.multipart/$uid/1";
 ok($r->{status} == 400 && $r->{code} eq "BadDigest" && -f $p1 && do {
     open my $f, "<:raw", $p1; local $/; <$f> } eq $payload,
     "UploadPart bad CRC: $r->{status} $r->{code}, earlier part intact");
 $r = req("PUT", "/ck/mp.bin?partNumber=2&uploadId=$uid", $trunc,
     aws_headers($plen, "x-amz-checksum-crc64nvme"), $STREAM);
-ok($r->{status} == 400 && !-e "$data/ck/.multipart/$uid/2",
+ok($r->{status} == 400 && !-e "$data/buckets/ck/.multipart/$uid/2",
     "UploadPart truncated: $r->{status}, no part stored");
 
-my @tmp = grep { /\.tmp\./ } glob("$data/ck/* $data/ck/.multipart/$uid/*");
+my @tmp = grep { /\.tmp\./ } glob("$data/buckets/ck/* $data/buckets/ck/.multipart/$uid/*");
 ok(@tmp == 0, "no temp files left (@tmp)");
 
 exit($fails ? 1 : 0);

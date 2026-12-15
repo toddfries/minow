@@ -321,6 +321,6 @@ done
 sh "$WORK/reader.sh" 1 > "$WORK/reader.final" 2>&1 ||
     { cat "$WORK/reader.final" >&2; fail "final reader failed"; }
 grep -q MISMATCH "$WORK/reader.final" && fail "final object inconsistent"
-ls "$DATA/pool" | grep -q '\.tmp\.' && fail "temp files left in the bucket"
+ls "$DATA/buckets/pool" | grep -q '\.tmp\.' && fail "temp files left in the bucket"
 echo "ok: 4 workers, 6 PUTs + DELETE + 16 GETs on one key x3: $good whole bodies, all match ETag and length"
 echo "21-pool passed"

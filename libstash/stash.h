@@ -279,6 +279,11 @@ const char *stash_data_dir(void);
 int stash_ndisks(void);
 const char *stash_disk(int i);
 int stash_disk_index(const char *key);
+/* <disk>/buckets/<bucket>, <disk>/buckets/<bucket>/<key>, <disk>/dbs/<bucket>.db */
+int stash_bucket_path(char *buf, size_t n, const char *disk, const char *bucket);
+int stash_object_path(char *buf, size_t n, const char *disk, const char *bucket,
+    const char *key);
+int stash_catalog_path(char *buf, size_t n, const char *disk, const char *bucket);
 int stash_find_object(char *buf, size_t buflen, const char *bucket,
     const char *key);
 int stash_mkdir_for(const char *file_path);

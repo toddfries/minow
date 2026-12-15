@@ -74,7 +74,7 @@ trap 'cleanup; exit 129' HUP
 
 # Populate the bucket on disk: 12 "directories" d00..d11 plus 5 top-level
 # keys with a space and '&' so XML escaping and url encoding are exercised.
-mkdir -p "$DATA/big"
+mkdir -p "$DATA/buckets/big"
 perl -e '
     my ($d, $n) = @ARGV;
     for my $i (0 .. $n - 1) {
@@ -89,8 +89,8 @@ perl -e '
         open my $fh, ">", "$d/$f" or die "$f: $!";
         close $fh;
     }
-' "$DATA/big" "$NKEYS"
-(cd "$DATA/big" && find . -type f | sed 's#^\./##' | LC_ALL=C sort) > "$WORK/fs.keys"
+' "$DATA/buckets/big" "$NKEYS"
+(cd "$DATA/buckets/big" && find . -type f | sed 's#^\./##' | LC_ALL=C sort) > "$WORK/fs.keys"
 [ "$(regress_count_lines "$WORK/fs.keys")" -eq "$NKEYS" ] || fail "populate"
 
 if [ -n "${MINOW_OBJD:-}" ]; then
