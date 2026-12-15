@@ -38,6 +38,8 @@ static int
 copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 {
 	unsigned char buf[65536];
+	off_t dirty = out_off;
+	off_t seen = in_off;
 
 	while (len > 0) {
 		size_t want = sizeof buf;
@@ -75,7 +77,13 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 		}
 		in_off += n;
 		len -= (uint64_t)n;
+		stash_pace_dirty(out, &dirty, out_off);
+		if (in_off - seen >= (off_t)64 * 1024 * 1024) {
+			stash_forget_read(in, seen, in_off);
+			seen = in_off;
+		}
 	}
+	stash_forget_read(in, seen, in_off);
 	return 0;
 }
 
@@ -229,6 +237,123 @@ out:
 		close(fd);
 	unlink(tmp);
 	return rc;
+}
+
+int
+stash_publish_inplace(const char *bucket, const char *key, int fd,
+    const char *tmp_path, uint64_t payload_len, const struct stash_meta *meta,
+    const char *ctype, const char *disp, const char *cache, const char *enc,
+    const void *extra, size_t extra_len)
+{
+	char obj[1024];
+	const char *disk;
+	int primary;
+
+	if (meta == NULL || tmp_path == NULL || tmp_path[0] == '\0')
+		return STASH_ERR_INVAL;
+	primary = stash_disk_index(key);
+	disk = stash_disk(primary);
+	if (disk == NULL)
+		disk = stash_disk(0);
+	if (stash_object_path(obj, sizeof obj, disk, bucket, key) != 0)
+		return STASH_ERR_INVAL;
+	/* publish_disk seals a file it created. Hand it this fd by
+	 * letting it copy only when the bytes are not already in place.
+	 * Here they are: run the same seal by a zero-length copy from
+	 * the file onto itself is wrong. Call publish_disk's seal by
+	 * copying from this fd only for mirror disks, after sealing. */
+	{
+		stash_catalog *cat = NULL;
+		struct stash_catrec rec;
+		char sha[41], dbp[1100];
+		int rc = STASH_ERR_IO;
+
+		if (open_db(disk, bucket, &cat) != STASH_OK)
+			goto fail;
+		if (stash_catalog_begin(cat) != 0)
+			goto fail;
+		rec_from_meta(&rec, meta, "", ctype, disp, cache, enc,
+		    extra, extra_len);
+		{
+			unsigned char dig[20];
+			SHA_CTX ctx;
+			unsigned char buf[65536];
+			uint64_t left = payload_len;
+			off_t off = OBJV2_HDR;
+			static const char h[] = "0123456789abcdef";
+			int i;
+
+			SHA1_Init(&ctx);
+			while (left > 0) {
+				size_t want = sizeof buf;
+				ssize_t n;
+				if ((uint64_t)want > left)
+					want = (size_t)left;
+				n = pread(fd, buf, want, off);
+				if (n <= 0)
+					goto fail;
+				SHA1_Update(&ctx, buf, (size_t)n);
+				off += n;
+				left -= (uint64_t)n;
+			}
+			SHA1_Final(dig, &ctx);
+			for (i = 0; i < 20; i++) {
+				sha[i * 2] = h[dig[i] >> 4];
+				sha[i * 2 + 1] = h[dig[i] & 0xf];
+			}
+			sha[40] = '\0';
+			snprintf(rec.obj_sha1, sizeof rec.obj_sha1, "%s", sha);
+		}
+		if (stash_catalog_upsert(cat, key, &rec) != 0)
+			goto fail;
+		if (objv2_seal(fd, rec.rowid, rec.obj_sha1) != 0)
+			goto fail;
+		if (stash_fsync_file(fd, tmp_path) != 0)
+			goto fail;
+		if (stash_catalog_commit(cat) != 0)
+			goto fail;
+		stash_catalog_close(cat);
+		cat = NULL;
+		if (stash_catalog_path(dbp, sizeof dbp, disk, bucket) == 0)
+			stash_fs_trace("catalog", dbp, NULL);
+		if (stash_test_rename_delay() > 0)
+			usleep(stash_test_rename_delay() * 1000);
+		if (stash_rename_file(tmp_path, obj) != 0) {
+			unlink(tmp_path);
+			return STASH_ERR_IO;
+		}
+		if (stash_dirsync_file(obj) != 0)
+			return STASH_ERR_IO;
+		if (stash_ndisks() > 1) {
+			int mirror = open(obj, O_RDONLY | O_CLOEXEC);
+			int i, nd = stash_ndisks();
+
+			if (mirror < 0)
+				return STASH_ERR_IO;
+			for (i = 0; i < nd; i++) {
+				int d = (primary + i) % nd;
+				if (d == primary)
+					continue;
+				rc = publish_disk(stash_disk(d), bucket, key,
+				    mirror, OBJV2_HDR, payload_len, meta,
+				    rec.obj_sha1, ctype, disp, cache, enc,
+				    extra, extra_len);
+				if (rc != STASH_OK) {
+					close(mirror);
+					return rc;
+				}
+			}
+			close(mirror);
+		}
+		return STASH_OK;
+fail:
+		if (cat) {
+			stash_catalog_rollback(cat);
+			stash_catalog_close(cat);
+		}
+		unlink(tmp_path);
+		return rc;
+	}
 }
 
 int

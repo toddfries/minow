@@ -537,9 +537,18 @@ result_push(struct cir_xfer *x)
 	}
 }
 
+/* aux 1: this ABORT is the end of a GET, not a PUT temp. */
+static void
+get_done(struct cir_xfer *x)
+{
+	if (x->kind == 2 && x->bucket[0] != '\0')
+		send_op(x, OP_ABORT, 0, 1, NULL, 0);
+}
+
 static void
 xfer_free(struct cir_xfer *x)
 {
+	get_done(x);
 	if (x->dg != NULL)
 		stash_digest_free(x->dg);
 	free(x->out);
@@ -572,6 +581,8 @@ static void
 xfer_fail(struct cir_xfer *x, int http, const char *code, const char *reason,
     const char *msg)
 {
+	if (x->kind == 2)
+		get_done(x);
 	if (x->kind == 1 && x->bucket[0] != '\0') {
 		unsigned char pay[6 + CIR_NAME + CIR_KEY + 20];
 		size_t names;
@@ -1172,6 +1183,11 @@ handle_frame(const unsigned char *msg, size_t n)
 		return;
 	}
 	pay = msg + CIR_HDR;
+	if (op == OP_ABORT && aux == 1 && strcmp(local_station, "net") != 0) {
+		/* Net finished or abandoned a GET. Close the object fd. */
+		stash_circuit_read_end(xfer);
+		return;
+	}
 	if (strcmp(local_station, "net") == 0) {
 		struct cir_xfer *x = xfer_find(xfer);
 
@@ -1216,14 +1232,27 @@ handle_frame(const unsigned char *msg, size_t n)
 				    0, NULL, 0);
 				return;
 			}
-			rc = stash_circuit_pread(bucket, key, buf, want, offset);
+			rc = stash_circuit_pread(bucket, key, buf, want, offset,
+			    xfer);
 			if (rc != STASH_OK) {
 				free(buf);
 				reply_frame(OP_ERR, xfer, offset, rc, 0, NULL, 0);
 				return;
 			}
-			reply_frame(OP_DATA, xfer, offset, STASH_OK, want,
-			    buf, want);
+			{
+				struct timespec ts0, ts1;
+				uint64_t a, b;
+
+				clock_gettime(CLOCK_MONOTONIC, &ts0);
+				reply_frame(OP_DATA, xfer, offset, STASH_OK, want,
+				    buf, want);
+				clock_gettime(CLOCK_MONOTONIC, &ts1);
+				a = (uint64_t)ts0.tv_sec * 1000000000ull
+				    + (uint64_t)ts0.tv_nsec;
+				b = (uint64_t)ts1.tv_sec * 1000000000ull
+				    + (uint64_t)ts1.tv_nsec;
+				stash_circuit_read_send(xfer, b - a);
+			}
 			free(buf);
 			return;
 		}

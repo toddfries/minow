@@ -251,6 +251,13 @@ int stash_publish(const char *bucket, const char *key, int fd,
     off_t payload_off, uint64_t payload_len, const struct stash_meta *meta,
     const char *ctype, const char *disp, const char *cache, const char *enc,
     const void *extra, size_t extra_len);
+/* fd already holds the payload at offset 92, under tmp_path on the
+ * primary disk. Seal the header in place, sync the catalog, rename
+ * onto the object. Other disks get one copy of those bytes. */
+int stash_publish_inplace(const char *bucket, const char *key, int fd,
+    const char *tmp_path, uint64_t payload_len, const struct stash_meta *meta,
+    const char *ctype, const char *disp, const char *cache, const char *enc,
+    const void *extra, size_t extra_len);
 /* 0 and *outlen set, or -1 when the blob would pass 32 names or 8192
  * bytes, or a name or value contains CR, LF, or (names) a colon. */
 int stash_user_meta_pack(unsigned char *dst, size_t cap, size_t *outlen,
@@ -284,6 +291,11 @@ int stash_bucket_path(char *buf, size_t n, const char *disk, const char *bucket)
 int stash_object_path(char *buf, size_t n, const char *disk, const char *bucket,
     const char *key);
 int stash_catalog_path(char *buf, size_t n, const char *disk, const char *bucket);
+/* fsync fd once *mark is 64 MiB behind now, so a multi-gigabyte
+ * write cannot pin the whole object as dirty pages. */
+void stash_pace_dirty(int fd, off_t *mark, off_t now);
+/* Tell the kernel the bytes in [start, end) will not be read again. */
+void stash_forget_read(int fd, off_t start, off_t end);
 int stash_find_object(char *buf, size_t buflen, const char *bucket,
     const char *key);
 int stash_mkdir_for(const char *file_path);
@@ -336,7 +348,12 @@ int stash_circuit_commit(const char *bucket, const char *key, const char *tag,
     const char *cache, const char *enc, const void *extra, size_t extra_len);
 int stash_circuit_abort(const char *bucket, const char *key, const char *tag);
 int stash_circuit_pread(const char *bucket, const char *key,
-    void *buf, size_t n, uint64_t offset);
+    void *buf, size_t n, uint64_t offset, unsigned int xfer);
+/* GET finished or abandoned. Logs the one-line counter and closes
+ * the object fd kept for that transfer. */
+void stash_circuit_read_end(unsigned int xfer);
+/* Nanoseconds spent queueing one chunk toward net. */
+void stash_circuit_read_send(unsigned int xfer, uint64_t ns);
 
 /* Byte circuit between net and disk shuttles. Object bytes stay in
  * this C path; Perl only sees ids and status. */

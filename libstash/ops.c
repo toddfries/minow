@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
@@ -152,6 +153,50 @@ disk_index(const char *key)
     for (p = (const unsigned char *)key; *p; p++)
         h = (h ^ *p) * 16777619u;
     return (int)(h % (unsigned)g_ndisks);
+}
+
+/* A few hundred megabytes of dirty data is enough. Past that, sync
+ * so the rest of the machine is not pushed into swap. */
+#define STASH_PACE ((off_t)64 * 1024 * 1024)
+
+void
+stash_pace_dirty(int fd, off_t *mark, off_t now)
+{
+    if (mark == NULL || fd < 0)
+        return;
+    if (now - *mark < STASH_PACE)
+        return;
+    if (fsync(fd) == 0) {
+        off_t prev = *mark;
+
+        *mark = now;
+        stash_forget_read(fd, prev, now);
+    }
+}
+
+void
+stash_forget_read(int fd, off_t start, off_t end)
+{
+    long pg;
+    off_t a, b;
+    void *p;
+    size_t len;
+
+    if (fd < 0 || end <= start)
+        return;
+    pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0)
+        pg = 4096;
+    a = start & ~((off_t)pg - 1);
+    b = end & ~((off_t)pg - 1);
+    if (b <= a)
+        return;
+    len = (size_t)(b - a);
+    p = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, a);
+    if (p == MAP_FAILED)
+        return;
+    (void)madvise(p, len, MADV_DONTNEED);
+    munmap(p, len);
 }
 
 static const char *
@@ -1391,6 +1436,7 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
     if (out_fd < 0) return STASH_ERR_IO;
     
     struct stash_buf *buf = stash_buf_acquire();
+    off_t part_bytes = 0;
     if (!buf) {
         close(out_fd);
         unlink(tmp_path);
@@ -1453,6 +1499,7 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
         }
         SHA256_Final(shadig, &sha);
         MD5_Final(pdig, &pmd5);
+        part_bytes = off;
     }
     
     stash_buf_release(buf);
@@ -1462,6 +1509,9 @@ int stash_multipart_put_part_body(const char *bucket, const char *key,
         stash_digest_free(dg);
         return STASH_ERR_IO;
     }
+    /* The part is on disk. Drop its pages so a 1 GiB upload of 5 MiB
+     * parts does not leave the whole object cached. */
+    stash_forget_read(out_fd, 0, part_bytes);
     close(out_fd);
     /* Same rule as put_fd: a real digest must match the bytes read. */
     if (payload_hash != NULL && payload_hash[0] != '\0' &&
@@ -1533,9 +1583,22 @@ int stash_multipart_complete(const char *bucket, const char *key,
         return STASH_ERR_INVAL;
     
     char tmp_path[1100];
-    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", obj_path, getpid())
-        >= (int)sizeof(tmp_path))
-        return STASH_ERR_INVAL;
+    {
+        unsigned char rnd[8];
+        char hex[17];
+        const char *base = strrchr(obj_path, '/');
+        int i;
+
+        if (base == NULL)
+            return STASH_ERR_INVAL;
+        arc4random_buf(rnd, sizeof rnd);
+        for (i = 0; i < 8; i++)
+            snprintf(hex + i * 2, 3, "%02x", rnd[i]);
+        if (snprintf(tmp_path, sizeof tmp_path, "%.*s/.%s.%s",
+            (int)(base - obj_path), obj_path, hex, base + 1)
+            >= (int)sizeof tmp_path)
+            return STASH_ERR_INVAL;
+    }
     
     if (mkdir_parents(obj_path) != 0)
         return STASH_ERR_IO;
@@ -1554,6 +1617,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
     unsigned char dig[MD5_DIGEST_LENGTH];
     MD5_Init(&md5);
     off_t offset = 0;
+    off_t dirty = 0;
     for (int i = 0; i < part_count; i++) {
         char part_path[1024];
         if (part_numbers[i] < 1 || part_numbers[i] > 10000 ||
@@ -1575,6 +1639,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
         
         MD5_CTX pmd5;
         unsigned char pdig[MD5_DIGEST_LENGTH];
+        off_t part_at = 0;
         MD5_Init(&pmd5);
         while (1) {
             ssize_t n = read(in_fd, buf->data, buf->cap);
@@ -1582,7 +1647,8 @@ int stash_multipart_complete(const char *bucket, const char *key,
             if (n == 0) break;
             /* A read error used to end the part quietly and splice a
              * short object together. */
-            if (n < 0 || stash_pwrite_full(out_fd, buf->data, n, offset) != 0) {
+            if (n < 0 || stash_pwrite_full(out_fd, buf->data, n,
+                (off_t)OBJV2_HDR + offset) != 0) {
                 stash_buf_release(buf);
                 close(in_fd);
                 close(out_fd);
@@ -1591,9 +1657,13 @@ int stash_multipart_complete(const char *bucket, const char *key,
             }
             MD5_Update(&pmd5, buf->data, (size_t)n);
             offset += n;
+            part_at += n;
+            stash_pace_dirty(out_fd, &dirty, offset);
             mpu_heartbeat(beat_fd, &beat);
         }
+        stash_forget_read(in_fd, 0, part_at);
         close(in_fd);
+        unlink(part_path);
         MD5_Final(pdig, &pmd5);
         MD5_Update(&md5, pdig, sizeof pdig);
     }
@@ -1614,10 +1684,9 @@ int stash_multipart_complete(const char *bucket, const char *key,
         m.etag[MD5_DIGEST_LENGTH] = (uint8_t)(part_count & 0xff);
         m.etag[MD5_DIGEST_LENGTH + 1] = (uint8_t)((part_count >> 8) & 0xff);
         m.etag_len = MD5_DIGEST_LENGTH + 2;
-        prc = stash_publish(bucket, key, out_fd, 0, (uint64_t)offset, &m,
-            NULL, NULL, NULL, NULL, NULL, 0);
+        prc = stash_publish_inplace(bucket, key, out_fd, tmp_path,
+            (uint64_t)offset, &m, NULL, NULL, NULL, NULL, NULL, 0);
         close(out_fd);
-        unlink(tmp_path);
         return prc;
     }
 }
@@ -1771,56 +1840,44 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
         }
     }
 
-    if (stash_http_open(fd, 200, "OK",
-        "Content-Type: application/xml\r\n") != 0)
-        return STASH_ERR_IO;
-    {
-        const char *pms = getenv("STASH_TEST_COMPLETE_PAUSE_MS");
-        if (pms != NULL && atoi(pms) > 0)
-            usleep((useconds_t)atoi(pms) * 1000);
-    }
+    /* The object is on disk before any status byte is written. A 200
+     * sent first made clients look up a key that did not exist yet,
+     * and a failed complete still looked like success. */
     rc = stash_multipart_complete(bucket, key, upload_id, nparts, parts,
-        NULL, fd);
+        NULL, -1);
     if (rc != STASH_OK) {
         const char *err =
             "<Error><Code>InternalError</Code>"
             "<Message>complete failed</Message></Error>\n";
+        if (stash_http_open(fd, 500, "Internal Server Error",
+            "Content-Type: application/xml\r\n") != 0)
+            return STASH_ERR_IO;
         (void)stash_write_full(fd, err, strlen(err));
         return STASH_OK;
     }
+    if (stash_http_open(fd, 200, "OK",
+        "Content-Type: application/xml\r\n") != 0)
+        return STASH_ERR_IO;
     {
         char etag[128];
         char done[1100];
         FILE *fp;
         int n;
         struct stash_meta m;
-        char *k = NULL;
-        char obj[1024];
 
         etag[0] = '\0';
-        if (make_obj_path(obj, sizeof obj, bucket, key) == 0) {
-            char meta[1100];
-            int mn = snprintf(meta, sizeof meta, "%s.meta", obj);
-            int mfd;
-            if (mn > 0 && (size_t)mn < sizeof meta &&
-                (mfd = open(meta, O_RDONLY | O_CLOEXEC)) >= 0) {
-                if (stash_meta_read(mfd, &k, &m) == 0 && m.etag_len >= 16) {
-                    static const char hex[] = "0123456789abcdef";
-                    int i, o = 0;
-                    for (i = 0; i < 16 && o + 2 < (int)sizeof etag; i++) {
-                        etag[o++] = hex[(m.etag[i] >> 4) & 0xf];
-                        etag[o++] = hex[m.etag[i] & 0xf];
-                    }
-                    if (m.etag_len >= 18) {
-                        unsigned cnt = m.etag[16] | ((unsigned)m.etag[17] << 8);
-                        snprintf(etag + o, sizeof etag - (size_t)o,
-                            "-%u", cnt);
-                    } else
-                        etag[o] = '\0';
-                }
-                free(k);
-                close(mfd);
+        if (stash_head(bucket, key, &m) == STASH_OK && m.etag_len >= 16) {
+            static const char hex[] = "0123456789abcdef";
+            int i, o = 0;
+            for (i = 0; i < 16 && o + 2 < (int)sizeof etag; i++) {
+                etag[o++] = hex[(m.etag[i] >> 4) & 0xf];
+                etag[o++] = hex[m.etag[i] & 0xf];
             }
+            if (m.etag_len >= 18) {
+                unsigned cnt = m.etag[16] | ((unsigned)m.etag[17] << 8);
+                snprintf(etag + o, sizeof etag - (size_t)o, "-%u", cnt);
+            } else
+                etag[o] = '\0';
         }
         if (etag[0] == '\0')
             snprintf(etag, sizeof etag, "complete");
@@ -1956,10 +2013,9 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
         } else {
             plen = (uint64_t)st.st_size - OBJV2_HDR;
         }
-        prc = stash_publish(bucket, key, fd, OBJV2_HDR, plen, meta,
+        prc = stash_publish_inplace(bucket, key, fd, tmp, plen, meta,
             ctype, disp, cache, enc, extra, extra_len);
         close(fd);
-        unlink(tmp);
         if (prc != STASH_OK)
             return prc;
     }
@@ -1967,36 +2023,191 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
     return STASH_OK;
 }
 
+/* One open file per GET. The sealed header is hashed once, then each
+ * chunk is a pread of the span the client asked for. */
+#define READ_HOLDS 64
+struct read_hold {
+    int used;
+    int logged;
+    unsigned int xfer;
+    int fd;
+    int v2;
+    uint64_t payload;
+    uint64_t chunks;
+    uint64_t verify_calls;
+    uint64_t hashed;
+    uint64_t pread_ns;
+    uint64_t verify_ns;
+    uint64_t send_ns;
+    uint64_t forget_at;
+    char bucket[256];
+    char key[1024];
+};
+static struct read_hold read_holds[READ_HOLDS];
+
+static uint64_t
+mono_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static struct read_hold *
+read_hold_find(unsigned int xfer)
+{
+    int i;
+
+    for (i = 0; i < READ_HOLDS; i++) {
+        if (read_holds[i].used && read_holds[i].xfer == xfer)
+            return &read_holds[i];
+    }
+    return NULL;
+}
+
+static void
+read_hold_log(struct read_hold *h)
+{
+    if (h == NULL || h->logged)
+        return;
+    fprintf(stderr,
+        "stash: GET %s/%s bytes=%llu chunks=%llu verify_calls=%llu hashed=%llu verify_s=%.3f pread_s=%.3f send_s=%.3f\n",
+        h->bucket, h->key,
+        (unsigned long long)h->payload,
+        (unsigned long long)h->chunks,
+        (unsigned long long)h->verify_calls,
+        (unsigned long long)h->hashed,
+        (double)h->verify_ns / 1e9,
+        (double)h->pread_ns / 1e9,
+        (double)h->send_ns / 1e9);
+    h->logged = 1;
+}
+
+static void
+read_hold_drop(struct read_hold *h)
+{
+    if (h == NULL)
+        return;
+    if (h->fd >= 0)
+        close(h->fd);
+    memset(h, 0, sizeof *h);
+    h->fd = -1;
+}
+
+static struct read_hold *
+read_hold_new(unsigned int xfer)
+{
+    struct read_hold *h = read_hold_find(xfer);
+    int i;
+
+    if (h != NULL)
+        return h;
+    for (i = 0; i < READ_HOLDS; i++) {
+        if (!read_holds[i].used) {
+            memset(&read_holds[i], 0, sizeof read_holds[i]);
+            read_holds[i].used = 1;
+            read_holds[i].xfer = xfer;
+            read_holds[i].fd = -1;
+            return &read_holds[i];
+        }
+    }
+    return NULL;
+}
+
+void
+stash_circuit_read_send(unsigned int xfer, uint64_t ns)
+{
+    struct read_hold *h = read_hold_find(xfer);
+
+    if (h != NULL)
+        h->send_ns += ns;
+}
+
+void
+stash_circuit_read_end(unsigned int xfer)
+{
+    struct read_hold *h = read_hold_find(xfer);
+
+    if (h == NULL)
+        return;
+    read_hold_log(h);
+    read_hold_drop(h);
+}
+
 int
 stash_circuit_pread(const char *bucket, const char *key,
-    void *buf, size_t n, uint64_t offset)
+    void *buf, size_t n, uint64_t offset, unsigned int xfer)
 {
+    struct read_hold *h;
     char obj[1024];
-    int fd, rc;
+    off_t at;
+    uint64_t t0;
+    int rc;
 
     if (n == 0)
         return STASH_OK;
     if (buf == NULL)
         return STASH_ERR_INVAL;
-    if (find_obj_path(obj, sizeof obj, bucket, key) != 0)
-        return STASH_ERR_NOTFOUND;
-    fd = open(obj, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return STASH_ERR_NOTFOUND;
-    {
+    h = read_hold_find(xfer);
+    if (h == NULL)
+        h = read_hold_new(xfer);
+    if (h == NULL)
+        return STASH_ERR_NOMEM;
+    if (h->fd < 0) {
+        struct stat st;
         unsigned char mag[2];
-        ssize_t nr = read(fd, mag, 2);
+        ssize_t nr;
+
+        if (find_obj_path(obj, sizeof obj, bucket, key) != 0) {
+            read_hold_drop(h);
+            return STASH_ERR_NOTFOUND;
+        }
+        h->fd = open(obj, O_RDONLY | O_CLOEXEC);
+        if (h->fd < 0) {
+            read_hold_drop(h);
+            return STASH_ERR_NOTFOUND;
+        }
+        snprintf(h->bucket, sizeof h->bucket, "%s", bucket);
+        snprintf(h->key, sizeof h->key, "%s", key);
+        if (fstat(h->fd, &st) != 0 || st.st_size < 0) {
+            read_hold_drop(h);
+            return STASH_ERR_IO;
+        }
+        h->payload = (uint64_t)st.st_size;
+        nr = read(h->fd, mag, 2);
         if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
             uint64_t id;
             char hx[41], hh[41];
-            if (objv2_verify(fd, &id, hx, hh) != 0) {
-                close(fd);
+
+            t0 = mono_ns();
+            rc = objv2_verify(h->fd, &id, hx, hh);
+            h->verify_ns += mono_ns() - t0;
+            h->verify_calls++;
+            if (st.st_size >= OBJV2_HDR)
+                h->hashed += (uint64_t)st.st_size - OBJV2_HDR;
+            if (rc != 0) {
+                read_hold_drop(h);
                 return STASH_ERR_CRC;
             }
-            offset += OBJV2_HDR;
+            h->v2 = 1;
+            h->payload = (uint64_t)st.st_size - OBJV2_HDR;
         }
     }
-    rc = stash_pread_full(fd, buf, n, (off_t)offset);
-    close(fd);
-    return rc == 0 ? STASH_OK : STASH_ERR_IO;
+    at = (off_t)offset + (h->v2 ? OBJV2_HDR : 0);
+    t0 = mono_ns();
+    rc = stash_pread_full(h->fd, buf, n, at);
+    h->pread_ns += mono_ns() - t0;
+    if (rc != 0)
+        return STASH_ERR_IO;
+    h->chunks++;
+    if (offset - h->forget_at >= (uint64_t)64 * 1024 * 1024) {
+        off_t base = h->v2 ? OBJV2_HDR : 0;
+        stash_forget_read(h->fd, base + (off_t)h->forget_at,
+            base + (off_t)offset);
+        h->forget_at = offset;
+    }
+    if (offset + n >= h->payload)
+        read_hold_log(h);
+    return STASH_OK;
 }

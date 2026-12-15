@@ -1,5 +1,7 @@
 # regress - Regression tests for objd
 # ISC License
+#
+# 28-scale.sh is manual. It writes /usr/obj and runs from 2 bytes to 4 GiB.
 
 .include <bsd.own.mk>
 
