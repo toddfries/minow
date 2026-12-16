@@ -53,7 +53,7 @@
 
 #define CIR_LINKS	64
 #define CIR_XFER	256
-#define CIR_CHUNK	245760
+#define CIR_CHUNK	1048576
 #define CIR_ROUTE	64
 #define CIR_HDR		92
 #define CIR_NAME	256
@@ -390,7 +390,7 @@ link_init(struct cir_link *L, int fd, int index, const char *station)
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 	/* A unix write fills the peer's receive buffer. SO_RCVBUF is allowed
 	 * after pledge; SO_SNDBUF is not, and trying it aborts the process.
-	 * 2 MiB lets one ~256 KiB DATA frame land in a single write. */
+	 * 2 MiB lets one 1 MiB DATA frame land in a single write. */
 	{
 		int bytes = 2 * 1024 * 1024;
 

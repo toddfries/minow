@@ -20,7 +20,7 @@
 # MSG_REQUEST carrying one fd (a pipe) and the reserved header (64-bit
 # connection id, peer address/port); the child writes through the fd,
 # answers MSG_ACK and exits on MSG_SHUTDOWN. pgrep -xf must find the
-# child's title. Oversized (> 262144) and type 0 composes must fail.
+# child's title. Oversized (> STASH_IMSG_MAX) and type 0 composes must fail.
 #
 # Part 2 runs objd: all five pgrep -xf titles, an unsigned GET answered
 # 403 (net -> parent -> acl -> parent -> net) and a signed ListBuckets
@@ -123,7 +123,7 @@ close $cs;
 my $ib = Stash::Imsg->new(fileno($ps)) or die "imsgbuf_init: $!";
 
 # Oversized and type 0 must be refused before anything is sent.
-my $big = "x" x 262145;    # one byte over the 262144 payload cap
+my $big = "x" x 1114113;    # one byte over the STASH_IMSG_MAX payload cap
 die "oversized compose accepted\n" if $ib->compose(Stash::MSG_ACK, $big, -1) == 1;
 die "type 0 compose accepted\n" if $ib->compose(0, "", -1) == 1;
 

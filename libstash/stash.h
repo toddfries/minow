@@ -138,7 +138,7 @@ void stash_buf_release(struct stash_buf *buf);
 /* Largest imsg payload between objd processes (imsgbuf_set_maxsize adds
  * the 16-byte header on top); an oversized compose fails with ERANGE.
  * Object bytes do not belong in imsgs. */
-#define STASH_IMSG_MAX 262144
+#define STASH_IMSG_MAX 1114112
 
 /* HTTP response framing. extra is "Name: value\r\n" lines or empty. */
 int stash_http_header(int fd, int status, const char *reason,
