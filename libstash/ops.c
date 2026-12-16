@@ -34,6 +34,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <time.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <strings.h>
 #include <libgen.h>
@@ -1106,7 +1107,7 @@ int stash_get_sendfile(int out_fd, const char *bucket, const char *key,
     {
         unsigned char mag[2];
         ssize_t nr = read(in_fd, mag, 2);
-        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+        if (nr == 2 && mag[0] == 'M' && (mag[1] == '2' || mag[1] == '3')) {
             uint64_t id;
             char hx[41], hh[41];
             if (objv2_verify(in_fd, &id, hx, hh) != 0) {
@@ -1154,7 +1155,7 @@ int stash_head(const char *bucket, const char *key, struct stash_meta *meta) {
     if (fd >= 0) {
         unsigned char mag[2];
         ssize_t nr = read(fd, mag, 2);
-        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+        if (nr == 2 && mag[0] == 'M' && (mag[1] == '2' || mag[1] == '3')) {
             uint64_t id;
             char hx[41], hh[41];
             stash_catalog *cat = NULL;
@@ -1295,7 +1296,7 @@ stash_copy_replace(const char *dst_bucket, const char *dst_key,
     {
         unsigned char mag[2];
         ssize_t nr = pread(fd, mag, 2, 0);
-        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+        if (nr == 2 && mag[0] == 'M' && (mag[1] == '2' || mag[1] == '3')) {
             uint64_t id;
             char hx[41], hh[41];
             if (objv2_verify(fd, &id, hx, hh) != 0 ||
@@ -1615,7 +1616,10 @@ int stash_multipart_complete(const char *bucket, const char *key,
      * "-<part count>". md5 below is over the part digests, not the data. */
     MD5_CTX md5;
     unsigned char dig[MD5_DIGEST_LENGTH];
+    struct stash_leafhash leaf;
+    char root[41];
     MD5_Init(&md5);
+    stash_leafhash_init(&leaf, 0);
     off_t offset = 0;
     off_t dirty = 0;
     for (int i = 0; i < part_count; i++) {
@@ -1655,6 +1659,13 @@ int stash_multipart_complete(const char *bucket, const char *key,
                 unlink(tmp_path);
                 return STASH_ERR_IO;
             }
+            if (stash_leafhash_update(&leaf, buf->data, (size_t)n) != 0) {
+                stash_buf_release(buf);
+                close(in_fd);
+                close(out_fd);
+                unlink(tmp_path);
+                return STASH_ERR_IO;
+            }
             MD5_Update(&pmd5, buf->data, (size_t)n);
             offset += n;
             part_at += n;
@@ -1684,8 +1695,14 @@ int stash_multipart_complete(const char *bucket, const char *key,
         m.etag[MD5_DIGEST_LENGTH] = (uint8_t)(part_count & 0xff);
         m.etag[MD5_DIGEST_LENGTH + 1] = (uint8_t)((part_count >> 8) & 0xff);
         m.etag_len = MD5_DIGEST_LENGTH + 2;
+        if (stash_leafhash_final(&leaf, root, NULL) != 0) {
+            close(out_fd);
+            unlink(tmp_path);
+            return STASH_ERR_IO;
+        }
         prc = stash_publish_inplace(bucket, key, out_fd, tmp_path,
-            (uint64_t)offset, &m, NULL, NULL, NULL, NULL, NULL, 0);
+            (uint64_t)offset, &m, NULL, NULL, NULL, NULL, NULL, 0,
+            root);
         close(out_fd);
         return prc;
     }
@@ -1928,6 +1945,82 @@ cir_tmp_path(char *buf, size_t buflen, const char *bucket, const char *key,
     return 0;
 }
 
+static int
+lh_side(char *dst, size_t n, const char *tmp)
+{
+    int k = snprintf(dst, n, "%s.lh", tmp);
+
+    return (k < 0 || (size_t)k >= n) ? -1 : 0;
+}
+
+/* Cargo is one CIR_CHUNK (1 MiB) and the next cargo is not sent until
+ * this one is stored, so the bytes of one PUT arrive in order. The
+ * leaf state is a few SHA contexts, kept beside the temp because the
+ * next cargo may be written by a different shuttle. */
+static void
+lh_note(const char *tmp, const void *buf, size_t n, uint64_t offset)
+{
+    char path[1400];
+    int fd;
+    struct stash_leafhash st;
+
+    if (lh_side(path, sizeof path, tmp) != 0)
+        return;
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return;
+        }
+    }
+    if (stash_leafhash_load(&st, fd) != 0)
+        stash_leafhash_init(&st, 0);
+    if (st.bad || st.total != offset)
+        st.bad = 1;
+    else if (stash_leafhash_update(&st, buf, n) != 0)
+        st.bad = 1;
+    (void)stash_leafhash_save(&st, fd);
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+}
+
+static int
+lh_root(const char *tmp, uint64_t payload_len, char hex[41])
+{
+    char path[1400];
+    int fd, rc;
+    struct stash_leafhash st;
+
+    if (lh_side(path, sizeof path, tmp) != 0)
+        return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    while (flock(fd, LOCK_SH) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+    }
+    rc = stash_leafhash_load(&st, fd);
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+    if (rc != 0 || st.bad || st.total != payload_len)
+        return -1;
+    return stash_leafhash_final(&st, hex, NULL);
+}
+
+static void
+lh_drop(const char *tmp)
+{
+    char path[1400];
+
+    if (lh_side(path, sizeof path, tmp) == 0)
+        unlink(path);
+}
+
 int
 stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
     const void *buf, size_t n, uint64_t offset)
@@ -1951,8 +2044,10 @@ stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
         close(fd);
         return STASH_OK;
     }
-    if (stash_pwrite_full(fd, buf, n, (off_t)offset + OBJV2_HDR) == 0)
+    if (stash_pwrite_full(fd, buf, n, (off_t)offset + OBJV2_HDR) == 0) {
+        lh_note(tmp, buf, n, offset);
         rc = STASH_OK;
+    }
     close(fd);
     return rc == STASH_OK ? STASH_OK : STASH_ERR_IO;
 }
@@ -1964,6 +2059,7 @@ stash_circuit_abort(const char *bucket, const char *key, const char *tag)
 
     if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
         return STASH_ERR_INVAL;
+    lh_drop(tmp);
     if (unlink(tmp) != 0 && errno != ENOENT)
         return STASH_ERR_IO;
     return STASH_OK;
@@ -2013,8 +2109,16 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
         } else {
             plen = (uint64_t)st.st_size - OBJV2_HDR;
         }
-        prc = stash_publish_inplace(bucket, key, fd, tmp, plen, meta,
-            ctype, disp, cache, enc, extra, extra_len);
+        {
+            char root[41];
+            const char *hex = NULL;
+
+            if (lh_root(tmp, plen, root) == 0)
+                hex = root;
+            prc = stash_publish_inplace(bucket, key, fd, tmp, plen, meta,
+                ctype, disp, cache, enc, extra, extra_len, hex);
+        }
+        lh_drop(tmp);
         close(fd);
         if (prc != STASH_OK)
             return prc;
@@ -2186,7 +2290,7 @@ stash_circuit_pread(const char *bucket, const char *key,
         }
         h->payload = (uint64_t)st.st_size;
         nr = read(h->fd, mag, 2);
-        if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
+        if (nr == 2 && mag[0] == 'M' && (mag[1] == '2' || mag[1] == '3')) {
             if (!h->trusted) {
                 uint64_t id;
                 char hx[41], hh[41];

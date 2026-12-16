@@ -43,8 +43,15 @@ static const char schema[] =
     " content_disp TEXT NOT NULL DEFAULT '',"
     " cache_control TEXT NOT NULL DEFAULT '',"
     " content_enc TEXT NOT NULL DEFAULT '',"
-    " extra BLOB NOT NULL DEFAULT X''"
-    ");";
+    " extra BLOB NOT NULL DEFAULT X'',"
+    " file_sha1 TEXT NOT NULL DEFAULT '',"
+    " verified_at INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE TABLE IF NOT EXISTS patrol ("
+    " id INTEGER PRIMARY KEY CHECK (id = 1),"
+    " bucket_scan INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "INSERT OR IGNORE INTO patrol(id, bucket_scan) VALUES(1, 0);";
 
 static void
 put64(unsigned char p[8], uint64_t v)
@@ -77,6 +84,16 @@ apply_schema(sqlite3 *db)
 		sqlite3_free(err);
 		return -1;
 	}
+	/* Databases created before file_sha1. Duplicate-column is success. */
+	if (sqlite3_exec(db,
+	    "ALTER TABLE obj ADD COLUMN file_sha1 TEXT NOT NULL DEFAULT '';",
+	    NULL, NULL, &err) != SQLITE_OK)
+		sqlite3_free(err);
+	err = NULL;
+	if (sqlite3_exec(db,
+	    "ALTER TABLE obj ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0;",
+	    NULL, NULL, &err) != SQLITE_OK)
+		sqlite3_free(err);
 	return 0;
 }
 
@@ -175,14 +192,16 @@ stash_catalog_upsert(stash_catalog *c, const char *key, struct stash_catrec *rec
 	int rc;
 	const char *sql =
 	    "INSERT INTO obj(k,size,mtime,crc64,xxh_lo,xxh_hi,etag,obj_sha1,"
-	    "content_type,content_disp,cache_control,content_enc,extra) "
-	    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+	    "content_type,content_disp,cache_control,content_enc,extra,"
+	    "file_sha1,verified_at) "
+	    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
 	    "ON CONFLICT(k) DO UPDATE SET "
 	    "size=excluded.size,mtime=excluded.mtime,crc64=excluded.crc64,"
 	    "xxh_lo=excluded.xxh_lo,xxh_hi=excluded.xxh_hi,etag=excluded.etag,"
 	    "obj_sha1=excluded.obj_sha1,content_type=excluded.content_type,"
 	    "content_disp=excluded.content_disp,cache_control=excluded.cache_control,"
-	    "content_enc=excluded.content_enc,extra=excluded.extra";
+	    "content_enc=excluded.content_enc,extra=excluded.extra,"
+	    "file_sha1=excluded.file_sha1,verified_at=excluded.verified_at";
 
 	if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK)
 		return -1;
@@ -203,6 +222,8 @@ stash_catalog_upsert(stash_catalog *c, const char *key, struct stash_catrec *rec
 	sqlite3_bind_text(st, 11, rec->cache_control, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_text(st, 12, rec->content_enc, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_blob(st, 13, rec->extra, (int)rec->extra_len, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st, 14, rec->file_sha1, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st, 15, (sqlite3_int64)rec->verified_at);
 	rc = sqlite3_step(st);
 	sqlite3_finalize(st);
 	if (rc != SQLITE_DONE)
@@ -230,7 +251,8 @@ stash_catalog_get(stash_catalog *c, const char *key, struct stash_catrec *rec)
 	memset(rec, 0, sizeof *rec);
 	if (sqlite3_prepare_v2(c->db,
 	    "SELECT id,size,mtime,crc64,xxh_lo,xxh_hi,etag,obj_sha1,"
-	    "content_type,content_disp,cache_control,content_enc,extra "
+	    "content_type,content_disp,cache_control,content_enc,extra,"
+	    "file_sha1,verified_at "
 	    "FROM obj WHERE k=?", -1, &st, NULL) != SQLITE_OK)
 		return -1;
 	sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
@@ -284,8 +306,123 @@ stash_catalog_get(stash_catalog *c, const char *key, struct stash_catrec *rec)
 		memcpy(rec->extra, blob, (size_t)n);
 		rec->extra_len = (size_t)n;
 	}
+	if (sqlite3_column_text(st, 13))
+		snprintf(rec->file_sha1, sizeof rec->file_sha1, "%s",
+		    sqlite3_column_text(st, 13));
+	rec->verified_at = (int64_t)sqlite3_column_int64(st, 14);
 	sqlite3_finalize(st);
 	return 0;
+}
+
+static int
+one_key(stash_catalog *c, sqlite3_stmt *st, char *key, size_t keycap,
+    struct stash_catrec *rec)
+{
+	const char *k;
+	int step = sqlite3_step(st);
+
+	if (step != SQLITE_ROW) {
+		sqlite3_finalize(st);
+		return step == SQLITE_DONE ? 1 : -1;
+	}
+	k = (const char *)sqlite3_column_text(st, 0);
+	if (k == NULL || strlen(k) + 1 > keycap) {
+		sqlite3_finalize(st);
+		return -1;
+	}
+	snprintf(key, keycap, "%s", k);
+	sqlite3_finalize(st);
+	return stash_catalog_get(c, key, rec);
+}
+
+int
+stash_catalog_next_empty(stash_catalog *c, const char *after,
+    char *key, size_t keycap, struct stash_catrec *rec)
+{
+	sqlite3_stmt *st = NULL;
+
+	if (after == NULL)
+		after = "";
+	if (sqlite3_prepare_v2(c->db,
+	    "SELECT k FROM obj WHERE file_sha1='' AND k>? ORDER BY k LIMIT 1",
+	    -1, &st, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(st, 1, after, -1, SQLITE_TRANSIENT);
+	return one_key(c, st, key, keycap, rec);
+}
+
+int
+stash_catalog_next_stale(stash_catalog *c, int64_t cutoff,
+    char *key, size_t keycap, struct stash_catrec *rec)
+{
+	sqlite3_stmt *st = NULL;
+
+	if (sqlite3_prepare_v2(c->db,
+	    "SELECT k FROM obj WHERE file_sha1!='' AND verified_at<? "
+	    "ORDER BY verified_at, k LIMIT 1",
+	    -1, &st, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_int64(st, 1, (sqlite3_int64)cutoff);
+	return one_key(c, st, key, keycap, rec);
+}
+
+int
+stash_catalog_mark(stash_catalog *c, const char *key,
+    const char *file_sha1, int64_t verified_at, int set_file)
+{
+	sqlite3_stmt *st = NULL;
+	int rc;
+	const char *sql = set_file
+	    ? "UPDATE obj SET file_sha1=?, verified_at=? WHERE k=?"
+	    : "UPDATE obj SET verified_at=? WHERE k=?";
+
+	if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK)
+		return -1;
+	if (set_file) {
+		sqlite3_bind_text(st, 1, file_sha1 ? file_sha1 : "", -1,
+		    SQLITE_TRANSIENT);
+		sqlite3_bind_int64(st, 2, (sqlite3_int64)verified_at);
+		sqlite3_bind_text(st, 3, key, -1, SQLITE_TRANSIENT);
+	} else {
+		sqlite3_bind_int64(st, 1, (sqlite3_int64)verified_at);
+		sqlite3_bind_text(st, 2, key, -1, SQLITE_TRANSIENT);
+	}
+	rc = sqlite3_step(st);
+	sqlite3_finalize(st);
+	return rc == SQLITE_DONE ? 0 : -1;
+}
+
+int
+stash_catalog_bucket_scan(stash_catalog *c, int64_t *when)
+{
+	sqlite3_stmt *st = NULL;
+
+	if (when == NULL)
+		return -1;
+	*when = 0;
+	if (sqlite3_prepare_v2(c->db, "SELECT bucket_scan FROM patrol WHERE id=1",
+	    -1, &st, NULL) != SQLITE_OK)
+		return -1;
+	if (sqlite3_step(st) == SQLITE_ROW)
+		*when = (int64_t)sqlite3_column_int64(st, 0);
+	sqlite3_finalize(st);
+	return 0;
+}
+
+int
+stash_catalog_set_bucket_scan(stash_catalog *c, int64_t when)
+{
+	sqlite3_stmt *st = NULL;
+	int rc;
+
+	if (sqlite3_prepare_v2(c->db,
+	    "UPDATE patrol SET bucket_scan=? WHERE id=1", -1, &st, NULL)
+	    != SQLITE_OK)
+		return -1;
+	sqlite3_bind_int64(st, 1, (sqlite3_int64)when);
+	rc = sqlite3_step(st);
+	sqlite3_finalize(st);
+	return rc == SQLITE_DONE ? 0 : -1;
 }
 
 int

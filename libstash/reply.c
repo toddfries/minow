@@ -293,7 +293,8 @@ listed_size(const char *path, const struct stat *st)
 		return (unsigned long long)st->st_size;
 	n = read(fd, mag, sizeof mag);
 	close(fd);
-	if (n == 4 && mag[0] == 'M' && mag[1] == '2' && mag[2] == 2 &&
+	if (n == 4 && mag[0] == 'M' &&
+	    ((mag[1] == '2' && mag[2] == 2) || (mag[1] == '3' && mag[2] == 3)) &&
 	    mag[3] == 0)
 		return (unsigned long long)st->st_size - OBJV2_HDR;
 	return (unsigned long long)st->st_size;

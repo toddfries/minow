@@ -175,7 +175,7 @@ cmp "$WORK/hello.bin" "$WORK/body.out" || fail "copied bytes differ"
 # Both disks. The hash picks one as primary; mirror writes the other.
 [ -f "$D0/buckets/ops/hello2" ] || fail "copy missing on disk 0"
 [ -f "$D1/buckets/ops/hello2" ] || fail "copy missing on disk 1"
-perl -e 'sub pay { open my $f,"<:raw",$_[0] or die $!; my $b; read $f,$b,2; seek $f,($b eq "M2")?92:0,0; local $/; print scalar <$f> } my $a=pay($ARGV[0]); my $b=pay($ARGV[1]); exit($a eq $b?0:1)' "$D0/buckets/ops/hello2" "$D1/buckets/ops/hello2" || fail "mirror bytes differ"
+perl -e 'sub pay { open my $f,"<:raw",$_[0] or die $!; my $b; read $f,$b,2; seek $f,($b eq "M2" || $b eq "M3")?92:0,0; local $/; print scalar <$f> } my $a=pay($ARGV[0]); my $b=pay($ARGV[1]); exit($a eq $b?0:1)' "$D0/buckets/ops/hello2" "$D1/buckets/ops/hello2" || fail "mirror bytes differ"
 
 SIGN_HEADERS="x-amz-copy-source:/ops/missing"
 c=$(code PUT /ops/gone "" -H "x-amz-copy-source: /ops/missing")

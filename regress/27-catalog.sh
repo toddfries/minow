@@ -174,15 +174,29 @@ done
 c=$(code GET /old/n0)
 [ "$c" = "200" ] || fail "GET after conversion: $c"
 cmp "$WORK/body.out" "$WORK/leg0" || fail "converted bytes differ"
-perl - "$D0" "$D1" <<'PY' || fail "converted object is not v2 on both disks"
-use Digest::SHA qw(sha1_hex);
+perl - "$D0" "$D1" <<'PY' || fail "converted object is not v3 on both disks"
+use Digest::SHA qw(sha1 sha1_hex);
 my ($d0, $d1) = @ARGV;
+sub leaf_root {
+    my ($pay) = @_;
+    my $leaf = 33554432;
+    my $sha = Digest::SHA->new(1);
+    return $sha->hexdigest if length($pay) == 0;
+    my $off = 0;
+    while ($off < length($pay)) {
+        my $n = length($pay) - $off;
+        $n = $leaf if $n > $leaf;
+        $sha->add(sha1(substr($pay, $off, $n)));
+        $off += $n;
+    }
+    return $sha->hexdigest;
+}
 for my $p ("$d0/buckets/old/n0", "$d1/buckets/old/n0") {
     open my $f, "<:raw", $p or die "open $p: $!";
     my $h; read $f, $h, 92; local $/; my $pay = <$f> // "";
     die "short $p" if length($h) != 92;
-    die "magic $p" if substr($h, 0, 2) ne "M2" || unpack("v", substr($h, 2, 2)) != 2;
-    die "obj hash $p" if substr($h, 12, 40) ne sha1_hex($pay);
+    die "magic $p" if substr($h, 0, 2) ne "M3" || unpack("v", substr($h, 2, 2)) != 3;
+    die "obj hash $p" if substr($h, 12, 40) ne leaf_root($pay);
     my $blank = $h; substr($blank, 52, 40) = " " x 40;
     die "hdr hash $p" if substr($h, 52, 40) ne sha1_hex($blank);
     die "payload $p" if $pay ne "legacy-0\n";
@@ -198,15 +212,22 @@ c=$(code PUT /cat/hello.txt "$WORK/hello")
 [ "$c" = "200" ] || fail "put hello: $c"
 [ ! -e "$D0/buckets/cat/hello.txt.meta" ] && [ ! -e "$D1/buckets/cat/hello.txt.meta" ] \
     || fail "new put wrote .meta"
-perl - "$D0" "$D1" <<'PY' || fail "put hello is not a checked v2 object"
-use Digest::SHA qw(sha1_hex);
+perl - "$D0" "$D1" <<'PY' || fail "put hello is not a checked v3 object"
+use Digest::SHA qw(sha1 sha1_hex);
 my ($d0, $d1) = @ARGV;
-my @h;
+sub leaf_root {
+    my ($pay) = @_;
+    my $sha = Digest::SHA->new(1);
+    return $sha->hexdigest if length($pay) == 0;
+    $sha->add(sha1($pay));
+    return $sha->hexdigest;
+}
 for my $p ("$d0/buckets/cat/hello.txt", "$d1/buckets/cat/hello.txt") {
     open my $f, "<:raw", $p or die "open $p";
     my $hdr; read $f, $hdr, 92; local $/; my $pay = <$f> // "";
     die "payload" if $pay ne "hello world";
-    die "obj" if substr($hdr, 12, 40) ne sha1_hex($pay);
+    die "magic" if substr($hdr, 0, 2) ne "M3";
+    die "obj" if substr($hdr, 12, 40) ne leaf_root($pay);
     my $blank = $hdr; substr($blank, 52, 40) = " " x 40;
     die "hdr" if substr($hdr, 52, 40) ne sha1_hex($blank);
 }
@@ -215,7 +236,7 @@ for db in "$D0/dbs/cat.db" "$D1/dbs/cat.db"; do
     got=$(sqlite3 "$db" "SELECT k FROM obj WHERE k='hello.txt'")
     [ "$got" = "hello.txt" ] || fail "row missing in $db"
 done
-echo "ok: put is v2 on both disks, row stored, no .meta"
+echo "ok: put is v3 on both disks, row stored, no .meta"
 
 c=$(code PUT /cat/.catalog.sqlite "$WORK/hello")
 [ "$c" = "200" ] || fail "put .catalog.sqlite: $c"

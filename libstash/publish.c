@@ -33,9 +33,21 @@
 #include <openssl/sha.h>
 
 static unsigned pub_seq;
+static __thread void (*pub_pace)(size_t);
+static __thread int pub_store_file;
+static __thread char pub_file_sha[41];
+static __thread int64_t pub_verified;
+
+static void
+publish_pace(size_t n)
+{
+	if (pub_pace != NULL && n > 0)
+		pub_pace(n);
+}
 
 static int
-copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
+copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
+    struct stash_leafhash *leaf)
 {
 	unsigned char buf[65536];
 	off_t dirty = out_off;
@@ -55,6 +67,7 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 		}
 		if (n == 0)
 			return -1;
+		publish_pace((size_t)n);
 		if (pwrite(out, buf, (size_t)n, out_off) != n && n > 0) {
 			/* short pwrite */
 			ssize_t left = n;
@@ -75,6 +88,8 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 		} else {
 			out_off += n;
 		}
+		if (leaf != NULL && stash_leafhash_update(leaf, buf, (size_t)n) != 0)
+			return -1;
 		in_off += n;
 		len -= (uint64_t)n;
 		stash_pace_dirty(out, &dirty, out_off);
@@ -162,52 +177,35 @@ publish_disk(const char *disk, const char *bucket, const char *key,
 		return STASH_ERR_IO;
 	if (ftruncate(fd, (off_t)(OBJV2_HDR + payload_len)) != 0)
 		goto out;
-	if (payload_len > 0 &&
-	    copy_span(payload_fd, payload_off, fd, OBJV2_HDR, payload_len) != 0)
-		goto out;
+	{
+		struct stash_leafhash leaf;
+
+		if (obj_hex == NULL)
+			stash_leafhash_init(&leaf, pub_store_file);
+		if (payload_len > 0 &&
+		    copy_span(payload_fd, payload_off, fd, OBJV2_HDR,
+		    payload_len, obj_hex == NULL ? &leaf : NULL) != 0)
+			goto out;
+		if (obj_hex == NULL &&
+		    stash_leafhash_final(&leaf, sha,
+		    pub_store_file ? pub_file_sha : NULL) != 0)
+			goto out;
+	}
 	if (open_db(disk, bucket, &cat) != STASH_OK)
 		goto out;
 	if (stash_catalog_begin(cat) != 0)
 		goto out;
-	rec_from_meta(&rec, meta, obj_hex ? obj_hex : "", ctype, disp, cache, enc,
+	rec_from_meta(&rec, meta, obj_hex ? obj_hex : sha, ctype, disp, cache, enc,
 	    extra, extra_len);
-	if (obj_hex == NULL) {
-		/* Hash after the bytes are on this fd, before the header. */
-		unsigned char dig[20];
-		SHA_CTX ctx;
-		unsigned char buf[65536];
-		uint64_t left = payload_len;
-		off_t off = OBJV2_HDR;
-
-		SHA1_Init(&ctx);
-		while (left > 0) {
-			size_t want = sizeof buf;
-			ssize_t n;
-			if ((uint64_t)want > left)
-				want = (size_t)left;
-			n = pread(fd, buf, want, off);
-			if (n <= 0)
-				goto out;
-			SHA1_Update(&ctx, buf, (size_t)n);
-			off += n;
-			left -= (uint64_t)n;
-		}
-		SHA1_Final(dig, &ctx);
-		{
-			static const char h[] = "0123456789abcdef";
-			int i;
-			for (i = 0; i < 20; i++) {
-				sha[i * 2] = h[dig[i] >> 4];
-				sha[i * 2 + 1] = h[dig[i] & 0xf];
-			}
-			sha[40] = '\0';
-		}
-		snprintf(rec.obj_sha1, sizeof rec.obj_sha1, "%s", sha);
-		obj_hex = rec.obj_sha1;
+	if (pub_store_file && pub_file_sha[0] != '\0') {
+		snprintf(rec.file_sha1, sizeof rec.file_sha1, "%s", pub_file_sha);
+		rec.verified_at = pub_verified;
 	}
+	if (obj_hex == NULL)
+		obj_hex = rec.obj_sha1;
 	if (stash_catalog_upsert(cat, key, &rec) != 0)
 		goto out;
-	if (objv2_seal(fd, rec.rowid, obj_hex) != 0)
+	if (objv3_seal(fd, rec.rowid, obj_hex) != 0)
 		goto out;
 	if (stash_fsync_file(fd, tmp) != 0)
 		goto out;
@@ -243,7 +241,7 @@ int
 stash_publish_inplace(const char *bucket, const char *key, int fd,
     const char *tmp_path, uint64_t payload_len, const struct stash_meta *meta,
     const char *ctype, const char *disp, const char *cache, const char *enc,
-    const void *extra, size_t extra_len)
+    const void *extra, size_t extra_len, const char *root_hex)
 {
 	char obj[1024];
 	const char *disk;
@@ -274,39 +272,15 @@ stash_publish_inplace(const char *bucket, const char *key, int fd,
 			goto fail;
 		rec_from_meta(&rec, meta, "", ctype, disp, cache, enc,
 		    extra, extra_len);
-		{
-			unsigned char dig[20];
-			SHA_CTX ctx;
-			unsigned char buf[65536];
-			uint64_t left = payload_len;
-			off_t off = OBJV2_HDR;
-			static const char h[] = "0123456789abcdef";
-			int i;
-
-			SHA1_Init(&ctx);
-			while (left > 0) {
-				size_t want = sizeof buf;
-				ssize_t n;
-				if ((uint64_t)want > left)
-					want = (size_t)left;
-				n = pread(fd, buf, want, off);
-				if (n <= 0)
-					goto fail;
-				SHA1_Update(&ctx, buf, (size_t)n);
-				off += n;
-				left -= (uint64_t)n;
-			}
-			SHA1_Final(dig, &ctx);
-			for (i = 0; i < 20; i++) {
-				sha[i * 2] = h[dig[i] >> 4];
-				sha[i * 2 + 1] = h[dig[i] & 0xf];
-			}
-			sha[40] = '\0';
-			snprintf(rec.obj_sha1, sizeof rec.obj_sha1, "%s", sha);
-		}
+		if (root_hex != NULL && strlen(root_hex) == 40)
+			snprintf(sha, sizeof sha, "%s", root_hex);
+		else if (stash_leafhash_fd(fd, OBJV2_HDR, payload_len, sha,
+		    NULL, pub_pace) != 0)
+			goto fail;
+		snprintf(rec.obj_sha1, sizeof rec.obj_sha1, "%s", sha);
 		if (stash_catalog_upsert(cat, key, &rec) != 0)
 			goto fail;
-		if (objv2_seal(fd, rec.rowid, rec.obj_sha1) != 0)
+		if (objv3_seal(fd, rec.rowid, rec.obj_sha1) != 0)
 			goto fail;
 		if (stash_fsync_file(fd, tmp_path) != 0)
 			goto fail;
@@ -738,13 +712,471 @@ stash_convert_one(void)
 	return did;
 }
 
+static int64_t
+patrol_now(void)
+{
+	const char *e = getenv("OBJD_PATROL_NOW");
+
+	if (e != NULL && e[0] != '\0')
+		return (int64_t)strtoll(e, NULL, 10);
+	return (int64_t)time(NULL);
+}
+
+static int64_t
+env_i64(const char *name, int64_t def)
+{
+	const char *e = getenv(name);
+	char *end = NULL;
+	long long v;
+
+	if (e == NULL || e[0] == '\0')
+		return def;
+	v = strtoll(e, &end, 10);
+	if (end == e)
+		return def;
+	return (int64_t)v;
+}
+
+static int
+peek_ver(const char *path)
+{
+	unsigned char mag[4];
+	int fd;
+	ssize_t n;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	n = read(fd, mag, 4);
+	close(fd);
+	if (n != 4 || mag[0] != 'M' || mag[3] != 0)
+		return 0;
+	if (mag[1] == '3' && mag[2] == 3)
+		return 3;
+	if (mag[1] == '2' && mag[2] == 2)
+		return 2;
+	return 0;
+}
+
+static void
+mark_all(const char *bucket, const char *key, const char *file_sha1,
+    int set_file, int64_t when)
+{
+	int i, nd = stash_ndisks();
+
+	if (nd < 1)
+		nd = 1;
+	for (i = 0; i < nd; i++) {
+		char db[1100];
+		stash_catalog *cat = NULL;
+
+		if (stash_catalog_path(db, sizeof db, stash_disk(i), bucket) != 0)
+			continue;
+		if (stash_catalog_open(db, &cat) != 0)
+			continue;
+		if (stash_catalog_begin(cat) == 0) {
+			if (stash_catalog_mark(cat, key, file_sha1, when, set_file) == 0)
+				stash_catalog_commit(cat);
+			else
+				stash_catalog_rollback(cat);
+		}
+		stash_catalog_close(cat);
+	}
+}
+
+/* 1 = did one file, 0 = this case has nothing. */
+static int
+patrol_case_empty(void)
+{
+	int i, nd = stash_ndisks();
+
+	if (nd < 1)
+		nd = 1;
+	for (i = 0; i < nd; i++) {
+		char root[1100];
+		DIR *d;
+		struct dirent *ent;
+		const char *disk = stash_disk(i);
+
+		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
+			continue;
+		d = opendir(root);
+		if (d == NULL)
+			continue;
+		while ((ent = readdir(d)) != NULL) {
+			size_t nl = strlen(ent->d_name);
+			char bucket[256], db[1100], after[1024], key[1024];
+			stash_catalog *cat = NULL;
+
+			if (nl < 4 || strcmp(ent->d_name + nl - 3, ".db") != 0)
+				continue;
+			if (nl - 3 >= sizeof bucket)
+				continue;
+			memcpy(bucket, ent->d_name, nl - 3);
+			bucket[nl - 3] = '\0';
+			if (stash_catalog_path(db, sizeof db, disk, bucket) != 0)
+				continue;
+			if (stash_catalog_open(db, &cat) != 0)
+				continue;
+			after[0] = '\0';
+			while (stash_catalog_next_empty(cat, after, key, sizeof key,
+			    &(struct stash_catrec){0}) == 0) {
+				char path[1200];
+				int ver;
+
+				snprintf(after, sizeof after, "%s", key);
+				if (stash_object_path(path, sizeof path, disk,
+				    bucket, key) != 0)
+					continue;
+				ver = peek_ver(path);
+				if (ver != 3)
+					continue;
+				stash_catalog_close(cat);
+				closedir(d);
+				{
+					char rh[41], fh[41], have[41];
+					unsigned char hdr[OBJV2_HDR];
+					int fd;
+					struct stat st;
+					int64_t now = patrol_now();
+
+					fd = open(path, O_RDONLY | O_CLOEXEC);
+					if (fd < 0 || fstat(fd, &st) != 0 ||
+					    st.st_size < OBJV2_HDR ||
+					    pread(fd, hdr, OBJV2_HDR, 0) != OBJV2_HDR ||
+					    stash_leafhash_fd(fd, OBJV2_HDR,
+					    (uint64_t)st.st_size - OBJV2_HDR,
+					    rh, fh, stash_patrol_pace) != 0) {
+						if (fd >= 0)
+							close(fd);
+						fprintf(stderr,
+						    "patrol: read failed %s/%s\n",
+						    bucket, key);
+						mark_all(bucket, key, NULL, 0, now);
+						return 1;
+					}
+					close(fd);
+					fprintf(stderr,
+					    "patrol: read %s/%s bytes=%llu\n",
+					    bucket, key,
+					    (unsigned long long)(st.st_size - OBJV2_HDR));
+					memcpy(have, hdr + 12, 40);
+					have[40] = '\0';
+					if (memcmp(have, rh, 40) != 0) {
+						fprintf(stderr,
+						    "patrol: mismatch %s/%s\n",
+						    bucket, key);
+						mark_all(bucket, key, NULL, 0, now);
+						return 1;
+					}
+					mark_all(bucket, key, fh, 1, now);
+					return 1;
+				}
+			}
+			stash_catalog_close(cat);
+		}
+		closedir(d);
+	}
+	return 0;
+}
+
+static int
+patrol_case_v2(void)
+{
+	int i, nd = stash_ndisks();
+
+	if (nd < 1)
+		nd = 1;
+	pub_store_file = 1;
+	pub_verified = patrol_now();
+	pub_file_sha[0] = '\0';
+	for (i = 0; i < nd; i++) {
+		char root[1100];
+		DIR *d;
+		struct dirent *ent;
+		const char *disk = stash_disk(i);
+
+		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
+			continue;
+		d = opendir(root);
+		if (d == NULL)
+			continue;
+		while ((ent = readdir(d)) != NULL) {
+			size_t nl = strlen(ent->d_name);
+			char bucket[256], db[1100], after[1024], key[1024];
+			stash_catalog *cat = NULL;
+			struct stash_catrec rec;
+
+			if (nl < 4 || strcmp(ent->d_name + nl - 3, ".db") != 0)
+				continue;
+			if (nl - 3 >= sizeof bucket)
+				continue;
+			memcpy(bucket, ent->d_name, nl - 3);
+			bucket[nl - 3] = '\0';
+			if (stash_catalog_path(db, sizeof db, disk, bucket) != 0)
+				continue;
+			if (stash_catalog_open(db, &cat) != 0)
+				continue;
+			after[0] = '\0';
+			while (stash_catalog_next_empty(cat, after, key, sizeof key,
+			    &rec) == 0) {
+				char path[1200];
+				int fd, ver;
+				struct stat st;
+				struct stash_meta m;
+
+				snprintf(after, sizeof after, "%s", key);
+				if (stash_object_path(path, sizeof path, disk,
+				    bucket, key) != 0)
+					continue;
+				ver = peek_ver(path);
+				if (ver != 2)
+					continue;
+				fd = open(path, O_RDONLY | O_CLOEXEC);
+				if (fd < 0 || fstat(fd, &st) != 0 ||
+				    st.st_size < OBJV2_HDR) {
+					if (fd >= 0)
+						close(fd);
+					continue;
+				}
+				memset(&m, 0, sizeof m);
+				m.size = (uint64_t)st.st_size - OBJV2_HDR;
+				m.mtime = rec.mtime;
+				m.crc64 = rec.crc64;
+				m.xxh3_lo = rec.xxh_lo;
+				m.xxh3_hi = rec.xxh_hi;
+				m.etag_len = (uint16_t)rec.etag_len;
+				if (rec.etag_len > 0 && rec.etag_len <= 18)
+					memcpy(m.etag, rec.etag, (size_t)rec.etag_len);
+				stash_catalog_close(cat);
+				closedir(d);
+				if (stash_publish(bucket, key, fd, OBJV2_HDR, m.size,
+				    &m, rec.content_type, rec.content_disp,
+				    rec.cache_control, rec.content_enc,
+				    rec.extra, rec.extra_len) != STASH_OK) {
+					close(fd);
+					pub_store_file = 0;
+					fprintf(stderr, "patrol: convert failed %s/%s\n",
+					    bucket, key);
+					return -1;
+				}
+				close(fd);
+				fprintf(stderr, "patrol: converted v2 %s/%s\n",
+				    bucket, key);
+				pub_store_file = 0;
+				return 1;
+			}
+			stash_catalog_close(cat);
+		}
+		closedir(d);
+	}
+	pub_store_file = 0;
+	return 0;
+}
+
+static int
+patrol_case_stale(void)
+{
+	int i, nd = stash_ndisks();
+	int64_t days = env_i64("OBJD_PATROL_VERIFY_DAYS", 30);
+	int64_t cutoff = patrol_now() - days * 86400;
+
+	if (nd < 1)
+		nd = 1;
+	for (i = 0; i < nd; i++) {
+		char root[1100];
+		DIR *d;
+		struct dirent *ent;
+		const char *disk = stash_disk(i);
+
+		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
+			continue;
+		d = opendir(root);
+		if (d == NULL)
+			continue;
+		while ((ent = readdir(d)) != NULL) {
+			size_t nl = strlen(ent->d_name);
+			char bucket[256], db[1100], key[1024], path[1200];
+			stash_catalog *cat = NULL;
+			struct stash_catrec rec;
+
+			if (nl < 4 || strcmp(ent->d_name + nl - 3, ".db") != 0)
+				continue;
+			if (nl - 3 >= sizeof bucket)
+				continue;
+			memcpy(bucket, ent->d_name, nl - 3);
+			bucket[nl - 3] = '\0';
+			if (stash_catalog_path(db, sizeof db, disk, bucket) != 0)
+				continue;
+			if (stash_catalog_open(db, &cat) != 0)
+				continue;
+			if (stash_catalog_next_stale(cat, cutoff, key, sizeof key,
+			    &rec) != 0) {
+				stash_catalog_close(cat);
+				continue;
+			}
+			stash_catalog_close(cat);
+			closedir(d);
+			if (stash_object_path(path, sizeof path, disk, bucket, key) != 0)
+				return 0;
+			if (peek_ver(path) != 3) {
+				mark_all(bucket, key, NULL, 0, patrol_now());
+				return 1;
+			}
+			{
+				char rh[41], fh[41], have[41];
+				unsigned char hdr[OBJV2_HDR];
+				int fd;
+				struct stat st;
+				int64_t now = patrol_now();
+
+				fd = open(path, O_RDONLY | O_CLOEXEC);
+				if (fd < 0 || fstat(fd, &st) != 0 ||
+				    st.st_size < OBJV2_HDR ||
+				    pread(fd, hdr, OBJV2_HDR, 0) != OBJV2_HDR ||
+				    stash_leafhash_fd(fd, OBJV2_HDR,
+				    (uint64_t)st.st_size - OBJV2_HDR, rh, fh,
+				    stash_patrol_pace) != 0) {
+					if (fd >= 0)
+						close(fd);
+					mark_all(bucket, key, NULL, 0, now);
+					return 1;
+				}
+				close(fd);
+				fprintf(stderr, "patrol: read %s/%s bytes=%llu\n",
+				    bucket, key,
+				    (unsigned long long)(st.st_size - OBJV2_HDR));
+				memcpy(have, hdr + 12, 40);
+				have[40] = '\0';
+				if (memcmp(have, rh, 40) != 0 ||
+				    (rec.file_sha1[0] != '\0' &&
+				     strcmp(rec.file_sha1, fh) != 0)) {
+					fprintf(stderr, "patrol: mismatch %s/%s\n",
+					    bucket, key);
+					mark_all(bucket, key, NULL, 0, now);
+					return 1;
+				}
+				mark_all(bucket, key, NULL, 0, now);
+				return 1;
+			}
+		}
+		closedir(d);
+	}
+	return 0;
+}
+
+static void
+patrol_scan_idle(void)
+{
+	int i, nd = stash_ndisks();
+	int64_t every = env_i64("OBJD_PATROL_SCAN_INTERVAL", 86400);
+	int64_t now = patrol_now();
+
+	if (nd < 1)
+		nd = 1;
+	for (i = 0; i < nd; i++) {
+		char root[1100];
+		DIR *d;
+		struct dirent *ent;
+		const char *disk = stash_disk(i);
+
+		if (snprintf(root, sizeof root, "%s/buckets", disk) >=
+		    (int)sizeof root)
+			continue;
+		d = opendir(root);
+		if (d == NULL)
+			continue;
+		while ((ent = readdir(d)) != NULL) {
+			char db[1100], bdir[1200];
+			stash_catalog *cat = NULL;
+			int64_t when = 0;
+			DIR *bd;
+			struct dirent *be;
+
+			if (ent->d_name[0] == '.')
+				continue;
+			if (stash_catalog_path(db, sizeof db, disk, ent->d_name) != 0)
+				continue;
+			if (stash_catalog_open(db, &cat) != 0)
+				continue;
+			if (stash_catalog_bucket_scan(cat, &when) != 0 ||
+			    (every > 0 && when != 0 && now - when < every)) {
+				stash_catalog_close(cat);
+				continue;
+			}
+			if (snprintf(bdir, sizeof bdir, "%s/%s", root, ent->d_name)
+			    >= (int)sizeof bdir) {
+				stash_catalog_close(cat);
+				continue;
+			}
+			bd = opendir(bdir);
+			if (bd != NULL) {
+				while ((be = readdir(bd)) != NULL) {
+					struct stash_catrec rec;
+					char child[1400];
+					struct stat st;
+
+					if (be->d_name[0] == '.')
+						continue;
+					if (snprintf(child, sizeof child, "%s/%s",
+					    bdir, be->d_name) >= (int)sizeof child)
+						continue;
+					if (lstat(child, &st) != 0 || !S_ISREG(st.st_mode))
+						continue;
+					if (stash_catalog_get(cat, be->d_name, &rec) == 1)
+						fprintf(stderr,
+						    "patrol: orphan %s/%s\n",
+						    ent->d_name, be->d_name);
+				}
+				closedir(bd);
+			}
+			if (stash_catalog_begin(cat) == 0) {
+				if (stash_catalog_set_bucket_scan(cat, now) == 0)
+					stash_catalog_commit(cat);
+				else
+					stash_catalog_rollback(cat);
+			}
+			fprintf(stderr, "patrol: scan %s/%s\n", disk, ent->d_name);
+			stash_catalog_close(cat);
+		}
+		closedir(d);
+	}
+}
+
 static void *
 convert_thread(void *arg)
 {
 	(void)arg;
 	for (;;) {
-		if (stash_convert_one() <= 0)
-			sleep(2);
+		int did = 0;
+		int v2;
+		int64_t idle = env_i64("OBJD_PATROL_INTERVAL", 3600);
+
+		pub_pace = stash_patrol_pace;
+		if (patrol_case_empty())
+			did = 1;
+		else {
+			v2 = patrol_case_v2();
+			if (v2 > 0)
+				did = 1;
+			else if (v2 == 0) {
+				pub_store_file = 1;
+				pub_verified = patrol_now();
+				pub_file_sha[0] = '\0';
+				if (stash_convert_one() > 0)
+					did = 1;
+				pub_store_file = 0;
+			}
+		}
+		if (!did && patrol_case_stale() > 0)
+			did = 1;
+		pub_pace = NULL;
+		if (did)
+			continue;
+		patrol_scan_idle();
+		if (idle < 1)
+			idle = 1;
+		sleep((unsigned)idle);
 	}
 	return NULL;
 }

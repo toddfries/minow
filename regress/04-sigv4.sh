@@ -117,7 +117,7 @@ code=$(http "$WORK/put.out" -X PUT \
     "http://$HOST/sigv4/hello.txt")
 echo "signed-put $code"
 [ "$code" = "200" ] || fail "signed PUT status $code"
-perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
+perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2" || $b eq "M3")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
 cmp "$WORK/body" "$WORK/stored" || fail "stored bytes mismatch"
 
 eval "$(perl "$ROOT/regress/sigv4-sign.pl" GET /sigv4/hello.txt "$HOST")"
@@ -152,7 +152,7 @@ echo "mutated-header $code"
 if [ -e "$DATA/buckets/sigv4/mut.txt" ]; then
     fail "mutated header wrote an object"
 fi
-perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
+perl -e 'open my $f,"<:raw",$ARGV[0] or die $!; my $b; read $f,$b,2; my $off=($b eq "M2" || $b eq "M3")?92:0; open my $o,">:raw",$ARGV[1] or die $!; seek $f,$off,0; local $/; print $o scalar <$f>' "$DATA/buckets/sigv4/hello.txt" "$WORK/stored" || fail "read stored object"
 cmp "$WORK/body" "$WORK/stored" || fail "hello.txt changed"
 
 # Clock skew: a correct signature for 2013 is still 403, and no file.

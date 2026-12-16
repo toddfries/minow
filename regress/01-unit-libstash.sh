@@ -26,6 +26,7 @@ trap 'rm -f test_libstash test_libstash.c' EXIT
 
 cat > test_libstash.c << 'TESTEOF'
 #include "stash.h"
+#include "objv2.h"
 #include "crc64_nvme.h"
 #include "xxhash.h"
 #include <stdio.h>
@@ -439,10 +440,72 @@ void test_rmbucket(void) {
     printf("rmbucket test passed\n");
 }
 
+static void feed(struct stash_leafhash *st, const unsigned char *p, size_t n, size_t step) {
+    size_t i = 0;
+    while (i < n) {
+        size_t t = n - i;
+        if (t > step) t = step;
+        assert(stash_leafhash_update(st, p + i, t) == 0);
+        i += t;
+    }
+}
+
+void test_leafhash() {
+    char root_a[41], root_b[41], file_a[41], file_b[41];
+    struct stash_leafhash st;
+    unsigned char *buf;
+    size_t i;
+    int fd;
+    char path[64];
+
+    stash_leafhash_init(&st, 1);
+    assert(stash_leafhash_final(&st, root_a, file_a) == 0);
+    snprintf(path, sizeof path, "/tmp/minow-leaf-XXXXXX");
+    fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(stash_leafhash_fd(fd, 0, 0, root_b, file_b, NULL) == 0);
+    assert(strcmp(root_a, root_b) == 0);
+    assert(strcmp(file_a, file_b) == 0);
+    close(fd);
+    unlink(path);
+
+    buf = malloc(STASH_LEAF_BYTES + 1);
+    assert(buf != NULL);
+    for (i = 0; i < STASH_LEAF_BYTES + 1; i++)
+        buf[i] = (unsigned char)(i * 17 + 3);
+
+    {
+        size_t lens[3];
+        int k;
+        lens[0] = 1;
+        lens[1] = STASH_LEAF_BYTES;
+        lens[2] = STASH_LEAF_BYTES + 1;
+        for (k = 0; k < 3; k++) {
+            size_t n = lens[k];
+            stash_leafhash_init(&st, 1);
+            feed(&st, buf, n, 1000);
+            assert(stash_leafhash_final(&st, root_a, file_a) == 0);
+            snprintf(path, sizeof path, "/tmp/minow-leaf-XXXXXX");
+            fd = mkstemp(path);
+            assert(fd >= 0);
+            assert(write(fd, buf, n) == (ssize_t)n);
+            assert(stash_leafhash_fd(fd, 0, n, root_b, file_b, NULL) == 0);
+            assert(strcmp(root_a, root_b) == 0);
+            assert(strcmp(file_a, file_b) == 0);
+            assert(strcmp(root_a, file_a) != 0);
+            close(fd);
+            unlink(path);
+        }
+    }
+    free(buf);
+    printf("leafhash test passed\n");
+}
+
 int main() {
     test_crc64();    test_rmbucket();
 
     test_xxh3();
+    test_leafhash();
     test_meta_serialize();
     test_sigv4();
     test_reserved_keys();

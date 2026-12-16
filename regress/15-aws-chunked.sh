@@ -262,7 +262,7 @@ sub obj_bytes {
     open my $f, "<:raw", $path or return undef;
     my $mag;
     read $f, $mag, 2;
-    seek $f, (defined $mag && $mag eq "M2") ? 92 : 0, 0;
+    seek $f, (defined $mag && ($mag eq "M2" || $mag eq "M3")) ? 92 : 0, 0;
     local $/;
     return scalar <$f>;
 }

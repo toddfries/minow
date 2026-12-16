@@ -124,6 +124,11 @@ sub read_conf_settings {
         $s{keepalive_idle} = $val if $var eq "keepalive_idle";
         $s{max_conns} = $val if $var eq "max_conns";
         $s{sock_buf} = $val if $var eq "sock_buf";
+        $s{patrol_bps} = $val if $var eq "patrol_bps";
+        $s{patrol_iops} = $val if $var eq "patrol_iops";
+        $s{patrol_interval} = $val if $var eq "patrol_interval";
+        $s{patrol_verify_days} = $val if $var eq "patrol_verify_days";
+        $s{patrol_scan_interval} = $val if $var eq "patrol_scan_interval";
     }
     seek($CONF_FH, 0, 0);
     return %s;
@@ -182,6 +187,17 @@ $MAX_CONNS = 1 if $MAX_CONNS < 1;
 # send-buffer autoscale and can pin a long flow at a few hundred KB/s.
 my $SOCK_BUF = int(setting_pick(undef, $ENV{OBJD_SOCKBUF},
     $CONF{sock_buf}, 2 * 1024 * 1024));
+# Patrol caps are read by the storage process from the environment.
+$ENV{OBJD_PATROL_BPS} = setting_pick(undef, $ENV{OBJD_PATROL_BPS},
+    $CONF{patrol_bps}, 4194304);
+$ENV{OBJD_PATROL_IOPS} = setting_pick(undef, $ENV{OBJD_PATROL_IOPS},
+    $CONF{patrol_iops}, 64);
+$ENV{OBJD_PATROL_INTERVAL} = setting_pick(undef, $ENV{OBJD_PATROL_INTERVAL},
+    $CONF{patrol_interval}, 3600);
+$ENV{OBJD_PATROL_VERIFY_DAYS} = setting_pick(undef,
+    $ENV{OBJD_PATROL_VERIFY_DAYS}, $CONF{patrol_verify_days}, 30);
+$ENV{OBJD_PATROL_SCAN_INTERVAL} = setting_pick(undef,
+    $ENV{OBJD_PATROL_SCAN_INTERVAL}, $CONF{patrol_scan_interval}, 86400);
 $SOCK_BUF = 65536 if $SOCK_BUF < 65536;
 $SOCK_BUF = 2 * 1024 * 1024 if $SOCK_BUF > 2 * 1024 * 1024;
 
