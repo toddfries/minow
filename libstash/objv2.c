@@ -158,13 +158,12 @@ write_full(int fd, const void *buf, size_t n, off_t off)
 	return 0;
 }
 
-int
-objv2_verify(int fd, uint64_t *rowid, char objhex[41], char hdrhex[41])
+static int
+header_ok(int fd, unsigned char hdr[OBJV2_HDR])
 {
-	unsigned char hdr[OBJV2_HDR], blank[OBJV2_HDR];
+	unsigned char blank[OBJV2_HDR];
 	unsigned char got[20], expect[20];
 	struct stat st;
-	char hex[41];
 
 	if (fstat(fd, &st) != 0 || st.st_size < OBJV2_HDR)
 		return -1;
@@ -174,17 +173,32 @@ objv2_verify(int fd, uint64_t *rowid, char objhex[41], char hdrhex[41])
 		return -1;
 	if (hdr[2] != 2 || hdr[3] != 0)
 		return -1;
-	if (sha_fd(fd, OBJV2_HDR, st.st_size, got) != 0)
-		return -1;
-	hex40(got, hex);
-	if (memcmp(hdr + 12, hex, 40) != 0)
-		return -1;
 	memcpy(blank, hdr, OBJV2_HDR);
 	memset(blank + 52, ' ', 40);
 	SHA1(blank, OBJV2_HDR, got);
 	if (parse40((char *)hdr + 52, expect) != 0)
 		return -1;
 	if (memcmp(got, expect, 20) != 0)
+		return -1;
+	return 0;
+}
+
+int
+objv2_verify(int fd, uint64_t *rowid, char objhex[41], char hdrhex[41])
+{
+	unsigned char hdr[OBJV2_HDR];
+	unsigned char got[20];
+	struct stat st;
+	char hex[41];
+
+	if (header_ok(fd, hdr) != 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || st.st_size < OBJV2_HDR)
+		return -1;
+	if (sha_fd(fd, OBJV2_HDR, st.st_size, got) != 0)
+		return -1;
+	hex40(got, hex);
+	if (memcmp(hdr + 12, hex, 40) != 0)
 		return -1;
 	if (rowid)
 		*rowid = get_u64(hdr + 4);

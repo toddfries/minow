@@ -352,6 +352,8 @@ int stash_circuit_pread(const char *bucket, const char *key,
 /* GET finished or abandoned. Logs the one-line counter and closes
  * the object fd kept for that transfer. */
 void stash_circuit_read_end(unsigned int xfer);
+/* STAT already hashed this transfer. Later preads must not hash again. */
+void stash_circuit_read_trust(unsigned int xfer);
 /* Nanoseconds spent queueing one chunk toward net. */
 void stash_circuit_read_send(unsigned int xfer, uint64_t ns);
 

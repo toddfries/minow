@@ -1268,6 +1268,9 @@ handle_frame(const unsigned char *msg, size_t n)
 				reply_frame(OP_ERR, xfer, 0, rc, 0, NULL, 0);
 				return;
 			}
+			/* stash_head already hashed the payload. The chunk
+			 * reads of this transfer must not hash it again. */
+			stash_circuit_read_trust(xfer);
 			hr = stash_object_http(bucket, key, http, sizeof http);
 			if (hr == STASH_ERR_CRC) {
 				reply_frame(OP_ERR, xfer, 0, STASH_ERR_CRC, 0,

@@ -154,6 +154,29 @@ sample is showing.
    shuttle is no longer hashing the whole object, then read the CSV
    again before widening it.
 
+## Measured
+
+`doc/science/01-current.csv` is the working path: one hash on the GET
+chunk path, object written once. Download holds about 76 MB/s from
+512 MiB through 2 GiB. At 4 GiB it falls to 30 MB/s because the file
+no longer fits in the cache and the payload is hashed twice: once in
+STAT before the 200, and again on the first chunk read.
+
+`doc/science/02-stat-once.csv` is the next change. STAT still hashes
+before any body byte. The chunk reads of that same transfer do not
+hash again. HEAD still hashes, because a damaged payload must not
+answer 200.
+
+| size | 01 down | 02 down |
+|---:|---:|---:|
+| 256 MiB | 4.1 s, 65 MB/s | 2.8 s, 96 MB/s |
+| 512 MiB | 7.1 s, 76 MB/s | 5.4 s, 99 MB/s |
+| 1 GiB | 14.1 s, 76 MB/s | 11.0 s, 98 MB/s |
+| 2 GiB | 28.0 s, 77 MB/s | 21.7 s, 99 MB/s |
+| 4 GiB | 142.3 s, 30 MB/s | 113.6 s, 38 MB/s |
+
+Upload stayed on the same line (about 22 MB/s through 2 GiB, 15 MB/s at 4 GiB). The change moved only the download column. At 4 GiB the chunk path logged `verify_calls=0`: STAT had already hashed, and the body did not hash again. The rate is still lower at 4 GiB than at 2 GiB because HEAD, which rclone sends first, still hashes the payload, and the file does not fit in the 2 GB cache.
+
 ## Runs
 
 Baseline, no objd change. Journal: `$HOME/tmp/objd-scale.csv`.

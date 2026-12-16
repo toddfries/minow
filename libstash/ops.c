@@ -2029,6 +2029,7 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
 struct read_hold {
     int used;
     int logged;
+    int trusted;
     unsigned int xfer;
     int fd;
     int v2;
@@ -2125,6 +2126,15 @@ stash_circuit_read_send(unsigned int xfer, uint64_t ns)
 }
 
 void
+stash_circuit_read_trust(unsigned int xfer)
+{
+    struct read_hold *h = read_hold_new(xfer);
+
+    if (h != NULL)
+        h->trusted = 1;
+}
+
+void
 stash_circuit_read_end(unsigned int xfer)
 {
     struct read_hold *h = read_hold_find(xfer);
@@ -2177,18 +2187,20 @@ stash_circuit_pread(const char *bucket, const char *key,
         h->payload = (uint64_t)st.st_size;
         nr = read(h->fd, mag, 2);
         if (nr == 2 && mag[0] == 'M' && mag[1] == '2') {
-            uint64_t id;
-            char hx[41], hh[41];
+            if (!h->trusted) {
+                uint64_t id;
+                char hx[41], hh[41];
 
-            t0 = mono_ns();
-            rc = objv2_verify(h->fd, &id, hx, hh);
-            h->verify_ns += mono_ns() - t0;
-            h->verify_calls++;
-            if (st.st_size >= OBJV2_HDR)
-                h->hashed += (uint64_t)st.st_size - OBJV2_HDR;
-            if (rc != 0) {
-                read_hold_drop(h);
-                return STASH_ERR_CRC;
+                t0 = mono_ns();
+                rc = objv2_verify(h->fd, &id, hx, hh);
+                h->verify_ns += mono_ns() - t0;
+                h->verify_calls++;
+                if (st.st_size >= OBJV2_HDR)
+                    h->hashed += (uint64_t)st.st_size - OBJV2_HDR;
+                if (rc != 0) {
+                    read_hold_drop(h);
+                    return STASH_ERR_CRC;
+                }
             }
             h->v2 = 1;
             h->payload = (uint64_t)st.st_size - OBJV2_HDR;
