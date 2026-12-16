@@ -254,12 +254,10 @@ int stash_publish(const char *bucket, const char *key, int fd,
 /* fd already holds the payload at offset 92, under tmp_path on the
  * primary disk. Seal the header in place, sync the catalog, rename
  * onto the object. Other disks get one copy of those bytes. */
-/* obj_sha1 is 40 hex chars from an in-order read-back, or NULL to
- * hash the payload here. */
 int stash_publish_inplace(const char *bucket, const char *key, int fd,
     const char *tmp_path, uint64_t payload_len, const struct stash_meta *meta,
     const char *ctype, const char *disp, const char *cache, const char *enc,
-    const void *extra, size_t extra_len, const char *obj_sha1);
+    const void *extra, size_t extra_len);
 /* 0 and *outlen set, or -1 when the blob would pass 32 names or 8192
  * bytes, or a name or value contains CR, LF, or (names) a colon. */
 int stash_user_meta_pack(unsigned char *dst, size_t cap, size_t *outlen,

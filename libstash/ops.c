@@ -37,7 +37,6 @@
 #include <stdio.h>
 #include <strings.h>
 #include <libgen.h>
-#include <sys/file.h>
 #include <openssl/md5.h>
 #include <openssl/sha.h>
 
@@ -1616,9 +1615,7 @@ int stash_multipart_complete(const char *bucket, const char *key,
      * "-<part count>". md5 below is over the part digests, not the data. */
     MD5_CTX md5;
     unsigned char dig[MD5_DIGEST_LENGTH];
-    struct objv2_hashq hq;
     MD5_Init(&md5);
-    objv2_hashq_init(&hq);
     off_t offset = 0;
     off_t dirty = 0;
     for (int i = 0; i < part_count; i++) {
@@ -1658,7 +1655,6 @@ int stash_multipart_complete(const char *bucket, const char *key,
                 unlink(tmp_path);
                 return STASH_ERR_IO;
             }
-            (void)objv2_hashq_note(&hq, out_fd, (uint64_t)offset, (uint64_t)n);
             MD5_Update(&pmd5, buf->data, (size_t)n);
             offset += n;
             part_at += n;
@@ -1688,16 +1684,8 @@ int stash_multipart_complete(const char *bucket, const char *key,
         m.etag[MD5_DIGEST_LENGTH] = (uint8_t)(part_count & 0xff);
         m.etag[MD5_DIGEST_LENGTH + 1] = (uint8_t)((part_count >> 8) & 0xff);
         m.etag_len = MD5_DIGEST_LENGTH + 2;
-        {
-            char follow[41];
-            const char *hex = NULL;
-
-            if (objv2_hashq_finish(&hq, (uint64_t)offset, follow) == 0)
-                hex = follow;
-            prc = stash_publish_inplace(bucket, key, out_fd, tmp_path,
-                (uint64_t)offset, &m, NULL, NULL, NULL, NULL, NULL, 0,
-                hex);
-        }
+        prc = stash_publish_inplace(bucket, key, out_fd, tmp_path,
+            (uint64_t)offset, &m, NULL, NULL, NULL, NULL, NULL, 0);
         close(out_fd);
         return prc;
     }
@@ -1940,78 +1928,6 @@ cir_tmp_path(char *buf, size_t buflen, const char *bucket, const char *key,
     return 0;
 }
 
-static int
-hf_side(char *dst, size_t n, const char *tmp)
-{
-    int k = snprintf(dst, n, "%s.hf", tmp);
-
-    return (k < 0 || (size_t)k >= n) ? -1 : 0;
-}
-
-/* Remember this write, then read back every payload byte that is now
- * in order on the fd. Another shuttle may own the next chunk, so the
- * queue is the sidecar, not this process. */
-static void
-hf_note_file(const char *tmp, int objfd, uint64_t off, uint64_t len)
-{
-    char path[1400];
-    int fd;
-    struct objv2_hashq q;
-
-    if (hf_side(path, sizeof path, tmp) != 0)
-        return;
-    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return;
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno != EINTR) {
-            close(fd);
-            return;
-        }
-    }
-    if (objv2_hashq_load(&q, fd) != 0)
-        objv2_hashq_init(&q);
-    (void)objv2_hashq_note(&q, objfd, off, len);
-    (void)objv2_hashq_save(&q, fd);
-    (void)flock(fd, LOCK_UN);
-    close(fd);
-}
-
-static int
-hf_finish_file(const char *tmp, uint64_t payload_len, char hex[41])
-{
-    char path[1400];
-    int fd, rc;
-    struct objv2_hashq q;
-
-    if (hf_side(path, sizeof path, tmp) != 0)
-        return -1;
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return -1;
-    while (flock(fd, LOCK_SH) != 0) {
-        if (errno != EINTR) {
-            close(fd);
-            return -1;
-        }
-    }
-    rc = objv2_hashq_load(&q, fd);
-    (void)flock(fd, LOCK_UN);
-    close(fd);
-    if (rc != 0)
-        return -1;
-    return objv2_hashq_finish(&q, payload_len, hex);
-}
-
-static void
-hf_drop(const char *tmp)
-{
-    char path[1400];
-
-    if (hf_side(path, sizeof path, tmp) == 0)
-        unlink(path);
-}
-
 int
 stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
     const void *buf, size_t n, uint64_t offset)
@@ -2035,10 +1951,8 @@ stash_circuit_pwrite(const char *bucket, const char *key, const char *tag,
         close(fd);
         return STASH_OK;
     }
-    if (stash_pwrite_full(fd, buf, n, (off_t)offset + OBJV2_HDR) == 0) {
-        hf_note_file(tmp, fd, offset, (uint64_t)n);
+    if (stash_pwrite_full(fd, buf, n, (off_t)offset + OBJV2_HDR) == 0)
         rc = STASH_OK;
-    }
     close(fd);
     return rc == STASH_OK ? STASH_OK : STASH_ERR_IO;
 }
@@ -2050,7 +1964,6 @@ stash_circuit_abort(const char *bucket, const char *key, const char *tag)
 
     if (cir_tmp_path(tmp, sizeof tmp, bucket, key, tag) != 0)
         return STASH_ERR_INVAL;
-    hf_drop(tmp);
     if (unlink(tmp) != 0 && errno != ENOENT)
         return STASH_ERR_IO;
     return STASH_OK;
@@ -2084,35 +1997,24 @@ stash_circuit_commit(const char *bucket, const char *key, const char *tag,
         if (fstat(fd, &st) != 0) {
             close(fd);
             unlink(tmp);
-            hf_drop(tmp);
             return STASH_ERR_IO;
         }
         if (st.st_size == 0) {
             if (ftruncate(fd, OBJV2_HDR) != 0) {
                 close(fd);
                 unlink(tmp);
-                hf_drop(tmp);
                 return STASH_ERR_IO;
             }
             plen = 0;
         } else if (st.st_size < OBJV2_HDR) {
             close(fd);
             unlink(tmp);
-            hf_drop(tmp);
             return STASH_ERR_IO;
         } else {
             plen = (uint64_t)st.st_size - OBJV2_HDR;
         }
-        {
-            char follow[41];
-            const char *hex = NULL;
-
-            if (hf_finish_file(tmp, plen, follow) == 0)
-                hex = follow;
-            prc = stash_publish_inplace(bucket, key, fd, tmp, plen, meta,
-                ctype, disp, cache, enc, extra, extra_len, hex);
-        }
-        hf_drop(tmp);
+        prc = stash_publish_inplace(bucket, key, fd, tmp, plen, meta,
+            ctype, disp, cache, enc, extra, extra_len);
         close(fd);
         if (prc != STASH_OK)
             return prc;

@@ -35,8 +35,7 @@
 static unsigned pub_seq;
 
 static int
-copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
-    struct objv2_hashq *hq, off_t payload_base)
+copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len)
 {
 	unsigned char buf[65536];
 	off_t dirty = out_off;
@@ -45,7 +44,6 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
 	while (len > 0) {
 		size_t want = sizeof buf;
 		ssize_t n;
-		off_t at;
 
 		if ((uint64_t)want > len)
 			want = (size_t)len;
@@ -57,7 +55,6 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
 		}
 		if (n == 0)
 			return -1;
-		at = out_off;
 		if (pwrite(out, buf, (size_t)n, out_off) != n && n > 0) {
 			/* short pwrite */
 			ssize_t left = n;
@@ -78,9 +75,6 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
 		} else {
 			out_off += n;
 		}
-		if (hq != NULL && at >= payload_base)
-			(void)objv2_hashq_note(hq, out,
-			    (uint64_t)(at - payload_base), (uint64_t)n);
 		in_off += n;
 		len -= (uint64_t)n;
 		stash_pace_dirty(out, &dirty, out_off);
@@ -91,25 +85,6 @@ copy_span(int in, off_t in_off, int out, off_t out_off, uint64_t len,
 	}
 	stash_forget_read(in, seen, in_off);
 	return 0;
-}
-
-static int
-hex40_ok(const char *s)
-{
-	int i;
-
-	if (s == NULL || strlen(s) != 40)
-		return 0;
-	for (i = 0; i < 40; i++) {
-		char c = s[i];
-
-		if (c >= '0' && c <= '9')
-			continue;
-		if (c >= 'a' && c <= 'f')
-			continue;
-		return 0;
-	}
-	return 1;
 }
 
 static int
@@ -187,19 +162,9 @@ publish_disk(const char *disk, const char *bucket, const char *key,
 		return STASH_ERR_IO;
 	if (ftruncate(fd, (off_t)(OBJV2_HDR + payload_len)) != 0)
 		goto out;
-	{
-		struct objv2_hashq hq;
-
-		if (obj_hex == NULL)
-			objv2_hashq_init(&hq);
-		if (payload_len > 0 &&
-		    copy_span(payload_fd, payload_off, fd, OBJV2_HDR, payload_len,
-		    obj_hex == NULL ? &hq : NULL, OBJV2_HDR) != 0)
-			goto out;
-		if (obj_hex == NULL &&
-		    objv2_hashq_finish(&hq, payload_len, sha) == 0)
-			obj_hex = sha;
-	}
+	if (payload_len > 0 &&
+	    copy_span(payload_fd, payload_off, fd, OBJV2_HDR, payload_len) != 0)
+		goto out;
 	if (open_db(disk, bucket, &cat) != STASH_OK)
 		goto out;
 	if (stash_catalog_begin(cat) != 0)
@@ -278,7 +243,7 @@ int
 stash_publish_inplace(const char *bucket, const char *key, int fd,
     const char *tmp_path, uint64_t payload_len, const struct stash_meta *meta,
     const char *ctype, const char *disp, const char *cache, const char *enc,
-    const void *extra, size_t extra_len, const char *obj_sha1)
+    const void *extra, size_t extra_len)
 {
 	char obj[1024];
 	const char *disk;
@@ -309,9 +274,7 @@ stash_publish_inplace(const char *bucket, const char *key, int fd,
 			goto fail;
 		rec_from_meta(&rec, meta, "", ctype, disp, cache, enc,
 		    extra, extra_len);
-		if (hex40_ok(obj_sha1)) {
-			snprintf(rec.obj_sha1, sizeof rec.obj_sha1, "%s", obj_sha1);
-		} else {
+		{
 			unsigned char dig[20];
 			SHA_CTX ctx;
 			unsigned char buf[65536];
