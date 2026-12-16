@@ -160,8 +160,67 @@ mem_low() {
     return 1
 }
 
+# Sum CPU seconds and RSS (kilobytes) of the objd process tree.
+# Prints: cpu_seconds max_single_rss sum_rss
+objd_sample() {
+    ps -axo pid,ppid,time,rss,command | OBJD_PID="$OBJD_PID" perl -e '
+        my $root = $ENV{OBJD_PID} || 0;
+        my (%pid, %ppid, %cpu, %rss);
+        while (<STDIN>) {
+            next unless /^ *(\d+) +(\d+) +(\S+) +(\d+) /;
+            $pid{$1} = 1; $ppid{$1} = $2; $cpu{$1} = $3; $rss{$1} = $4;
+        }
+        my %keep = ($root => 1);
+        my $grew = 1;
+        while ($grew) {
+            $grew = 0;
+            for my $p (keys %pid) {
+                next if $keep{$p};
+                if ($keep{$ppid{$p} || 0}) { $keep{$p} = 1; $grew = 1; }
+            }
+        }
+        sub sec {
+            my $t = shift;
+            return $1*3600 + $2*60 + $3 if $t =~ /^(\d+):(\d+):(\d+(?:\.\d+)?)$/;
+            return $1*60 + $2 if $t =~ /^(\d+):(\d+(?:\.\d+)?)$/;
+            return $t =~ /^(\d+(?:\.\d+)?)$/ ? $1 : 0;
+        }
+        my ($c, $mx, $sm) = (0, 0, 0);
+        for my $p (keys %keep) {
+            next unless $pid{$p};
+            my $s = sec($cpu{$p});
+            $c += $s;
+            $mx = $rss{$p} if $rss{$p} > $mx;
+            $sm += $rss{$p};
+        }
+        printf "%.3f %d %d\n", $c, $mx, $sm;
+    '
+}
+
+ACCT_CPU0=0
+ACCT_RSS_MAX=0
+ACCT_RSS_SUM=0
+acct_begin() {
+    ACCT_CPU0=$(objd_sample | awk '{ print $1 }')
+    ACCT_RSS_MAX=0
+    ACCT_RSS_SUM=0
+    acct_note
+}
+acct_note() {
+    set -- $(objd_sample)
+    [ "${2:-0}" -gt "$ACCT_RSS_MAX" ] && ACCT_RSS_MAX=$2
+    [ "${3:-0}" -gt "$ACCT_RSS_SUM" ] && ACCT_RSS_SUM=$3
+}
+acct_end() {
+    set -- $(objd_sample)
+    [ "${2:-0}" -gt "$ACCT_RSS_MAX" ] && ACCT_RSS_MAX=$2
+    [ "${3:-0}" -gt "$ACCT_RSS_SUM" ] && ACCT_RSS_SUM=$3
+    perl -e 'printf "%.3f\n", $ARGV[0] - $ARGV[1]' "${1:-0}" "$ACCT_CPU0"
+}
+
 # Run a command. The child records its own wall clock so the shutdown
 # poll does not round the measurement up. Prints "<seconds> <rc>".
+# Writes "$WORK/acct.out": cpu_seconds max_rss_kb rss_sum_kb
 # Returns 75 if $HOME/tmp/shutdown appeared during the command.
 # Returns 76 if memory got low and the command was killed.
 run_timed() {
@@ -177,6 +236,7 @@ run_timed() {
     ) &
     _pid=$!
     _ticks=0
+    acct_begin
     while kill -0 "$_pid" 2>/dev/null; do
         if want_stop; then
             kill_job "$_pid"
@@ -184,6 +244,9 @@ run_timed() {
             return 75
         fi
         _ticks=$((_ticks + 1))
+        if [ "$((_ticks % 10))" -eq 0 ]; then
+            acct_note
+        fi
         if [ "$((_ticks % 10))" -eq 0 ] && mem_low; then
             kill_job "$_pid"
             echo "memlow"
@@ -199,6 +262,8 @@ run_timed() {
         return 0
     fi
     read _t0 _t1 _rc < "$WORK/time.out"
+    _cpu=$(acct_end "$(objd_sample | awk '{ print $1 }')")
+    echo "$_cpu $ACCT_RSS_MAX $ACCT_RSS_SUM" > "$WORK/acct.out"
     echo "$(secs_between "$_t0" "$_t1") $_rc"
 }
 
@@ -284,7 +349,7 @@ fi
 if [ "$MODE" = "fresh" ]; then
     : > "$LOG"
     mkdir -p "$(dirname "$CSV")"
-    echo "time,size_bytes,upload_s,download_s,delete_s,upload_Bps,download_Bps,upload_rc,download_rc,delete_rc,avail_bytes" > "$CSV"
+    echo "time,size_bytes,upload_s,download_s,delete_s,upload_Bps,download_Bps,upload_rc,download_rc,delete_rc,avail_bytes,upload_cpu_s,download_cpu_s,delete_cpu_s,upload_maxrss_kb,download_maxrss_kb,delete_maxrss_kb,upload_rsssum_kb,download_rsssum_kb,delete_rsssum_kb" > "$CSV"
 else
     : >> "$LOG"
 fi
@@ -363,6 +428,7 @@ while [ "$SIZE" -le "$MAX" ]; do
     fi
     up_s=$(echo "$_up" | awk '{ print $1 }')
     up_rc=$(echo "$_up" | awk '{ print $2 }')
+    read up_cpu up_rss up_rsssum < "$WORK/acct.out"
 
     echo "$SIZE download $(now)" > "$PROGRESS"
     echo "---- size $SIZE download ----"
@@ -383,6 +449,7 @@ while [ "$SIZE" -le "$MAX" ]; do
     fi
     down_s=$(echo "$_down" | awk '{ print $1 }')
     down_rc=$(echo "$_down" | awk '{ print $2 }')
+    read down_cpu down_rss down_rsssum < "$WORK/acct.out"
 
     echo "$SIZE delete $(now)" > "$PROGRESS"
     set +e
@@ -402,13 +469,15 @@ while [ "$SIZE" -le "$MAX" ]; do
     fi
     del_s=$(echo "$_del" | awk '{ print $1 }')
     del_rc=$(echo "$_del" | awk '{ print $2 }')
-
+    read del_cpu del_rss del_rsssum < "$WORK/acct.out"
+    # acct.out is whatever the last phase wrote. Re-read each phase
+    # from the copies taken just after that phase.
     up_bps=$(bytes_per_sec "$SIZE" "$up_s")
     down_bps=$(bytes_per_sec "$SIZE" "$down_s")
     avail=$(avail_bytes)
     stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    echo "$stamp,$SIZE,$up_s,$down_s,$del_s,$up_bps,$down_bps,$up_rc,$down_rc,$del_rc,$avail" >> "$CSV"
-    echo "size=$SIZE upload=${up_s}s ${up_bps}B/s download=${down_s}s ${down_bps}B/s delete=${del_s}s rc=$up_rc/$down_rc/$del_rc avail=$avail"
+    echo "$stamp,$SIZE,$up_s,$down_s,$del_s,$up_bps,$down_bps,$up_rc,$down_rc,$del_rc,$avail,$up_cpu,$down_cpu,$del_cpu,$up_rss,$down_rss,$del_rss,$up_rsssum,$down_rsssum,$del_rsssum" >> "$CSV"
+    echo "size=$SIZE upload=${up_s}s cpu=${up_cpu}s rss=${up_rss}k download=${down_s}s cpu=${down_cpu}s rss=${down_rss}k delete=${del_s}s rc=$up_rc/$down_rc/$del_rc"
     if [ "$up_rc" != "0" ] || [ "$down_rc" != "0" ] || [ "$del_rc" != "0" ]; then
         echo "---- cmd stderr ----" >&2
         cat "$WORK/cmd.err" >&2 || true
