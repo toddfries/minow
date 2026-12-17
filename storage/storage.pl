@@ -96,9 +96,12 @@ my ($nputs, $ngets, $bytes_in, $bytes_out) = (0, 0, 0, 0);
 
 sub storage_ctl {
     my ($body) = @_;
-    my ($op, $arg) = split /\0/, $body, 2;
+    my ($op, $arg, $rel) = split /\0/, $body, 3;
     $op //= "";
     $arg //= "";
+    $rel = "" if !defined $rel ||
+        $rel !~ /\A[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*\z/;
+    Stash::place($rel);
     my $reply = "err: unknown command";
     if ($op eq "counters") {
         my ($pf, $pb) = Stash::patrol_totals();
@@ -134,6 +137,7 @@ sub storage_ctl {
             $reply = "err: rmbucket";
         }
     }
+    Stash::place("");
     $IB->send(Stash::MSG_CTL, $reply, -1);
 }
 
@@ -184,6 +188,7 @@ while (1) {
         DELETEOBJECTS => "POST", COPY => "PUT");
     my $log_method = $verb{$method // ""} // $method;
     serve($req, $cfd);
+    Stash::place("");
     POSIX::close($cfd);
     my ($status, $bytes, $broken) = Stash::resp_info();
     # Keep the connection only after a whole response with nothing left
@@ -236,6 +241,9 @@ sub serve {
         next unless defined $k && defined $v;
         $headers{lc($k)} = $v;
     }
+    my $place = $headers{"x-stash-place"} // "";
+    $place = "" if $place !~ /\A[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*\z/;
+    Stash::place($place);
 
     if ($method eq "PUT") {
         do_put($cfd, $bucket, $key, $clen, \%headers);
@@ -529,6 +537,33 @@ sub do_list_buckets {
         push @buckets, [ $name, $st[9] ];
     }
     closedir($dh);
+    my $disk = primary_disk($data_dir);
+    if (opendir(my $td, $disk)) {
+        while (defined(my $tid = readdir($td))) {
+            next unless $tid =~ /\A[1-9][0-9]*\z/;
+            next unless opendir(my $sd, "$disk/$tid");
+            while (defined(my $sid = readdir($sd))) {
+                next unless $sid =~ /\A[1-9][0-9]*\z/;
+                next unless opendir(my $od, "$disk/$tid/$sid");
+                while (defined(my $store = readdir($od))) {
+                    next unless $store =~ /\A[1-9][0-9]*\z/;
+                    my $broot = "$disk/$tid/$sid/$store";
+                    next unless opendir(my $bd, $broot);
+                    while (defined(my $name = readdir($bd))) {
+                        next if $name =~ /^\./;
+                        next unless bucket_name_ok($name);
+                        my @st = lstat("$broot/$name");
+                        next unless @st && -d _;
+                        push @buckets, [ $name, $st[9] ];
+                    }
+                    closedir($bd);
+                }
+                closedir($od);
+            }
+            closedir($sd);
+        }
+        closedir($td);
+    }
     @buckets = sort { $a->[0] cmp $b->[0] } @buckets;
 
     my $xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

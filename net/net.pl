@@ -384,10 +384,15 @@ sub parent_message {
     }
     if ($type == Stash::MSG_AUTH_REPLY && defined $payload && $payload =~ /^A\0/) {
         my $pend = shift @pending_auth;
-        my (undef, $ok) = split /\0/, $payload, 3;
+        my (undef, $ok, undef, $place) = split /\0/, $payload, 4;
         if (!$pend) {
             return;
         }
+        $place = "" if !defined $place ||
+            $place !~ /\A[1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*\z/;
+        delete $pend->{headers}{"x-stash-place"};
+        $pend->{place} = $place;
+        $pend->{headers}{"x-stash-place"} = $place if $place ne "";
         if (($ok // "") eq "1") {
             handoff($pend);
         } else {
@@ -822,6 +827,7 @@ sub circuit_ctrl {
         my $pend = delete $circ_wait{"$cid\0$reqno"} or return;
         my $sock = $pend->{sock};
         my $id;
+        Stash::place($pend->{place} // "");
         if (($pend->{op} // "") eq "GET") {
             $id = Stash::circuit_start_get(fileno($sock), $pend->{bucket},
                 $pend->{key}, $pend->{headers}{range} // "");
@@ -829,6 +835,7 @@ sub circuit_ctrl {
             my ($size, $chunked, $known) = put_framing($pend);
             my @uh = stored_user_headers($pend->{headers});
             if (!$uh[0]) {
+                Stash::place("");
                 send_error($sock, 400, "Bad Request");
                 finish_client($pend->{sel}, $sock);
                 $IB->send(Stash::MSG_CIRCUIT,
@@ -841,6 +848,7 @@ sub circuit_ctrl {
                 $pend->{headers}{"x-amz-trailer"} // "",
                 $uh[1], $uh[2], $uh[3], $uh[4], $uh[5]);
         }
+        Stash::place("");
         if (!defined $id || $id < 0) {
             send_error($sock, 503, "Service Unavailable");
             finish_client($pend->{sel}, $sock);

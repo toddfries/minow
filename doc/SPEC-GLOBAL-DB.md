@@ -7,6 +7,14 @@ The file is `<state dir>/global.db`. State dir is `OBJD_STATE_DIR`,
 or `<first OBJD_DATA_DIR>/_objd`. Owner is the daemon user, mode 0600.
 acl is the only process that opens it.
 
+The default object store (id 1) keeps its bytes at `<disk>/buckets/<bucket>/<key>`
+and its catalogs at `<disk>/dbs/<bucket>.db`. A store created later uses
+`<disk>/<tenant-id>/<subscription-id>/<store-id>/<bucket>/<key>` and
+`<disk>/<tenant-id>/<subscription-id>/<store-id>-dbs/<bucket>.db`.
+The ids are the integer primary keys. `tenant.uuid`, `subscription.uuid`,
+and `objectstore.uuid` are for a later API. They are not in the path
+and `objctl` does not print them.
+
 Tables: `principal`, `access_key`, `tenant`, `subscription`,
 `objectstore`, `bucket`, `grant_row`. The first start inserts tenant,
 subscription, and object store named `default`.

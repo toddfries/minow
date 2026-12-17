@@ -55,12 +55,14 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS tenant ("
     " id INTEGER PRIMARY KEY,"
     " name TEXT NOT NULL UNIQUE,"
+    " uuid TEXT NOT NULL DEFAULT '',"
     " created INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
     ");"
     "CREATE TABLE IF NOT EXISTS subscription ("
     " id INTEGER PRIMARY KEY,"
     " tenant_id INTEGER NOT NULL,"
     " name TEXT NOT NULL,"
+    " uuid TEXT NOT NULL DEFAULT '',"
     " created INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
     " UNIQUE(tenant_id, name)"
     ");"
@@ -68,6 +70,7 @@ static const char schema[] =
     " id INTEGER PRIMARY KEY,"
     " subscription_id INTEGER NOT NULL,"
     " name TEXT NOT NULL,"
+    " uuid TEXT NOT NULL DEFAULT '',"
     " created INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
     " UNIQUE(subscription_id, name)"
     ");"
@@ -283,6 +286,8 @@ insert_key(const char *ak, const char *sk, int grant_default)
 	return 0;
 }
 
+static void uuid_backfill(const char *table);
+
 int
 global_open(const char *path, const uint8_t master[32])
 {
@@ -300,6 +305,9 @@ global_open(const char *path, const uint8_t master[32])
 		db = NULL;
 		return -1;
 	}
+	uuid_backfill("tenant");
+	uuid_backfill("subscription");
+	uuid_backfill("objectstore");
 	memcpy(master_key, master, 32);
 	have_master = 1;
 	chmod(path, 0600);
@@ -591,19 +599,151 @@ count_id(const char *sql, sqlite3_int64 id, int *out)
 	return 0;
 }
 
+static void
+uuid_new(char out[37])
+{
+	uint8_t b[16];
+	static const char hex[] = "0123456789abcdef";
+	int i, o;
+
+	arc4random_buf(b, sizeof b);
+	b[6] = (uint8_t)((b[6] & 0x0f) | 0x40);
+	b[8] = (uint8_t)((b[8] & 0x3f) | 0x80);
+	o = 0;
+	for (i = 0; i < 16; i++) {
+		if (i == 4 || i == 6 || i == 8 || i == 10)
+			out[o++] = '-';
+		out[o++] = hex[b[i] >> 4];
+		out[o++] = hex[b[i] & 0x0f];
+	}
+	out[o] = '\0';
+}
+
+static void
+uuid_backfill(const char *table)
+{
+	char sql[160];
+	sqlite3_stmt *st = NULL;
+
+	snprintf(sql, sizeof sql,
+	    "ALTER TABLE %s ADD COLUMN uuid TEXT NOT NULL DEFAULT ''", table);
+	exec_sql(sql);
+	snprintf(sql, sizeof sql,
+	    "SELECT id FROM %s WHERE uuid IS NULL OR uuid=''", table);
+	if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+		return;
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		sqlite3_stmt *up = NULL;
+		char id[37];
+		char usql[128];
+
+		uuid_new(id);
+		snprintf(usql, sizeof usql, "UPDATE %s SET uuid=? WHERE id=?",
+		    table);
+		if (sqlite3_prepare_v2(db, usql, -1, &up, NULL) == SQLITE_OK) {
+			sqlite3_bind_text(up, 1, id, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_int64(up, 2, sqlite3_column_int64(st, 0));
+			sqlite3_step(up);
+			sqlite3_finalize(up);
+		}
+	}
+	sqlite3_finalize(st);
+}
+
 static int
-insert_name(const char *sql, sqlite3_int64 parent, const char *name)
+insert_name(const char *sql, sqlite3_int64 parent, const char *name,
+    int with_uuid)
 {
 	sqlite3_stmt *st = NULL;
 	int step;
+	char id[37];
 
 	if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
 		return -1;
 	sqlite3_bind_int64(st, 1, parent);
 	sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
+	if (with_uuid) {
+		uuid_new(id);
+		sqlite3_bind_text(st, 3, id, -1, SQLITE_TRANSIENT);
+	}
 	step = sqlite3_step(st);
 	sqlite3_finalize(st);
 	return step == SQLITE_DONE ? 0 : -1;
+}
+
+static int
+reply_ok_rel(char *out, size_t outlen, const char *rel)
+{
+	if (rel != NULL && rel[0] != '\0') {
+		snprintf(out, outlen, "ok %s", rel);
+		return 0;
+	}
+	return reply(out, outlen, "ok");
+}
+
+static void
+place_of_store(sqlite3_int64 sid, char *rel, size_t n)
+{
+	sqlite3_stmt *st = NULL;
+	sqlite3_int64 sub = 0, tid = 0;
+
+	if (rel == NULL || n == 0)
+		return;
+	rel[0] = '\0';
+	if (sid <= 1)
+		return;
+	if (sqlite3_prepare_v2(db,
+	    "SELECT subscription_id FROM objectstore WHERE id=?",
+	    -1, &st, NULL) != SQLITE_OK)
+		return;
+	sqlite3_bind_int64(st, 1, sid);
+	if (sqlite3_step(st) == SQLITE_ROW)
+		sub = sqlite3_column_int64(st, 0);
+	sqlite3_finalize(st);
+	st = NULL;
+	if (sub == 0)
+		return;
+	if (sqlite3_prepare_v2(db,
+	    "SELECT tenant_id FROM subscription WHERE id=?",
+	    -1, &st, NULL) != SQLITE_OK)
+		return;
+	sqlite3_bind_int64(st, 1, sub);
+	if (sqlite3_step(st) == SQLITE_ROW)
+		tid = sqlite3_column_int64(st, 0);
+	sqlite3_finalize(st);
+	if (tid == 0)
+		return;
+	snprintf(rel, n, "%lld/%lld/%lld",
+	    (long long)tid, (long long)sub, (long long)sid);
+}
+
+int
+global_place(const char *bucket, char *rel, size_t relsz)
+{
+	sqlite3_stmt *st = NULL;
+	sqlite3_int64 sid = 0;
+	int n = 0;
+
+	if (rel == NULL || relsz == 0)
+		return -1;
+	rel[0] = '\0';
+	if (!db || bucket == NULL || bucket[0] == '\0')
+		return 0;
+	if (sqlite3_prepare_v2(db,
+	    "SELECT objectstore_id FROM bucket WHERE name=?",
+	    -1, &st, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(st, 1, bucket, -1, SQLITE_TRANSIENT);
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		sid = sqlite3_column_int64(st, 0);
+		n++;
+	}
+	sqlite3_finalize(st);
+	if (n > 1)
+		return 1;
+	if (n == 1)
+		place_of_store(sid, rel, relsz);
+	return 0;
 }
 
 /* 0 when op was handled (reply already written). 1 when op is unknown. */
@@ -660,8 +800,8 @@ ctl_more(const char *op, const char *a, const char *b, const char *c,
 		    a, &id) != 0)
 			return reply(out, outlen, "err: tenant");
 		if (insert_name(
-		    "INSERT INTO subscription(tenant_id, name) VALUES(?,?)",
-		    id, b) != 0)
+		    "INSERT INTO subscription(tenant_id, name, uuid) VALUES(?,?,?)",
+		    id, b, 1) != 0)
 			return reply(out, outlen, "err: subscription");
 		return reply(out, outlen, "ok");
 	}
@@ -695,8 +835,8 @@ ctl_more(const char *op, const char *a, const char *b, const char *c,
 		if (rc != 0 || !token_ok(b))
 			return reply(out, outlen, "err: subscription");
 		if (insert_name(
-		    "INSERT INTO objectstore(subscription_id, name) VALUES(?,?)",
-		    id, b) != 0)
+		    "INSERT INTO objectstore(subscription_id, name, uuid) VALUES(?,?,?)",
+		    id, b, 1) != 0)
 			return reply(out, outlen, "err: store");
 		return reply(out, outlen, "ok");
 	}
@@ -733,6 +873,32 @@ ctl_more(const char *op, const char *a, const char *b, const char *c,
 		sqlite3_finalize(st);
 		return reply(out, outlen, "ok");
 	}
+	if (strcmp(op, "bucket-place") == 0) {
+		sqlite3_int64 sid = 0, bid = 0;
+		char rel[80];
+
+		rc = id_named("SELECT id FROM objectstore WHERE name=?", a, &sid);
+		if (rc == 2)
+			return reply(out, outlen, "err: ambiguous");
+		if (rc != 0)
+			return reply(out, outlen, "err: unknown store");
+		if (sqlite3_prepare_v2(db,
+		    "SELECT id FROM bucket WHERE objectstore_id=? AND name=?",
+		    -1, &st, NULL) != SQLITE_OK)
+			return reply(out, outlen, "err: bucket");
+		sqlite3_bind_int64(st, 1, sid);
+		sqlite3_bind_text(st, 2, b, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) != SQLITE_ROW) {
+			sqlite3_finalize(st);
+			return reply(out, outlen, "err: unknown bucket");
+		}
+		bid = sqlite3_column_int64(st, 0);
+		sqlite3_finalize(st);
+		st = NULL;
+		(void)bid;
+		place_of_store(sid, rel, sizeof rel);
+		return reply_ok_rel(out, outlen, rel);
+	}
 	if (strcmp(op, "bucket-add") == 0) {
 		rc = id_named("SELECT id FROM objectstore WHERE name=?", a, &id);
 		if (rc == 2)
@@ -741,9 +907,14 @@ ctl_more(const char *op, const char *a, const char *b, const char *c,
 			return reply(out, outlen, "err: store");
 		if (insert_name(
 		    "INSERT INTO bucket(objectstore_id, name) VALUES(?,?)",
-		    id, b) != 0)
+		    id, b, 0) != 0)
 			return reply(out, outlen, "err: bucket");
-		return reply(out, outlen, "ok");
+		{
+			char rel[80];
+
+			place_of_store(id, rel, sizeof rel);
+			return reply_ok_rel(out, outlen, rel);
+		}
 	}
 	if (strcmp(op, "bucket-rm") == 0) {
 		rc = id_named("SELECT id FROM objectstore WHERE name=?", a, &id);
@@ -968,10 +1139,16 @@ global_ctl(const char *cmd, size_t cmdlen, char *out, size_t outlen)
 	if (strcmp(op, "tenant-add") == 0) {
 		sqlite3_stmt *st = NULL;
 
-		sqlite3_prepare_v2(db, "INSERT INTO tenant(name) VALUES(?)",
+		sqlite3_prepare_v2(db, "INSERT INTO tenant(name, uuid) VALUES(?,?)",
 		    -1, &st, NULL);
-		sqlite3_bind_text(st, 1, field_at(buf, cmdlen + 1, 1), -1,
-		    SQLITE_TRANSIENT);
+		if (st != NULL) {
+			char id[37];
+
+			uuid_new(id);
+			sqlite3_bind_text(st, 1, field_at(buf, cmdlen + 1, 1), -1,
+			    SQLITE_TRANSIENT);
+			sqlite3_bind_text(st, 2, id, -1, SQLITE_TRANSIENT);
+		}
 		if (st == NULL || sqlite3_step(st) != SQLITE_DONE) {
 			if (st)
 				sqlite3_finalize(st);

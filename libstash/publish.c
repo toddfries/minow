@@ -811,16 +811,20 @@ patrol_case_empty(void)
 	if (nd < 1)
 		nd = 1;
 	for (i = 0; i < nd; i++) {
-		char root[1100];
+		char root[1100], rel[64];
 		DIR *d;
 		struct dirent *ent;
 		const char *disk = stash_disk(i);
+		int di;
 
-		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
-			continue;
+		for (di = 0; stash_dbdir_at(disk, di, root, sizeof root,
+		    rel, sizeof rel) == 0; di++) {
+		stash_place_set(rel);
 		d = opendir(root);
-		if (d == NULL)
+		if (d == NULL) {
+			stash_place_set("");
 			continue;
+		}
 		while ((ent = readdir(d)) != NULL) {
 			size_t nl = strlen(ent->d_name);
 			char bucket[256], db[1100], after[1024], key[1024];
@@ -895,7 +899,10 @@ patrol_case_empty(void)
 			stash_catalog_close(cat);
 		}
 		closedir(d);
+		stash_place_set("");
+		}
 	}
+	stash_place_set("");
 	return 0;
 }
 
@@ -910,16 +917,20 @@ patrol_case_v2(void)
 	pub_verified = patrol_now();
 	pub_file_sha[0] = '\0';
 	for (i = 0; i < nd; i++) {
-		char root[1100];
+		char root[1100], rel[64];
 		DIR *d;
 		struct dirent *ent;
 		const char *disk = stash_disk(i);
+		int di;
 
-		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
-			continue;
+		for (di = 0; stash_dbdir_at(disk, di, root, sizeof root,
+		    rel, sizeof rel) == 0; di++) {
+		stash_place_set(rel);
 		d = opendir(root);
-		if (d == NULL)
+		if (d == NULL) {
+			stash_place_set("");
 			continue;
+		}
 		while ((ent = readdir(d)) != NULL) {
 			size_t nl = strlen(ent->d_name);
 			char bucket[256], db[1100], after[1024], key[1024];
@@ -988,7 +999,10 @@ patrol_case_v2(void)
 			stash_catalog_close(cat);
 		}
 		closedir(d);
+		stash_place_set("");
+		}
 	}
+	stash_place_set("");
 	pub_store_file = 0;
 	return 0;
 }
@@ -1003,16 +1017,20 @@ patrol_case_stale(void)
 	if (nd < 1)
 		nd = 1;
 	for (i = 0; i < nd; i++) {
-		char root[1100];
+		char root[1100], rel[64];
 		DIR *d;
 		struct dirent *ent;
 		const char *disk = stash_disk(i);
+		int di;
 
-		if (snprintf(root, sizeof root, "%s/dbs", disk) >= (int)sizeof root)
-			continue;
+		for (di = 0; stash_dbdir_at(disk, di, root, sizeof root,
+		    rel, sizeof rel) == 0; di++) {
+		stash_place_set(rel);
 		d = opendir(root);
-		if (d == NULL)
+		if (d == NULL) {
+			stash_place_set("");
 			continue;
+		}
 		while ((ent = readdir(d)) != NULL) {
 			size_t nl = strlen(ent->d_name);
 			char bucket[256], db[1100], key[1024], path[1200];
@@ -1081,7 +1099,10 @@ patrol_case_stale(void)
 			}
 		}
 		closedir(d);
+		stash_place_set("");
+		}
 	}
+	stash_place_set("");
 	return 0;
 }
 
@@ -1095,17 +1116,20 @@ patrol_scan_idle(void)
 	if (nd < 1)
 		nd = 1;
 	for (i = 0; i < nd; i++) {
-		char root[1100];
+		char root[1100], rel[64];
 		DIR *d;
 		struct dirent *ent;
 		const char *disk = stash_disk(i);
+		int di;
 
-		if (snprintf(root, sizeof root, "%s/buckets", disk) >=
-		    (int)sizeof root)
-			continue;
+		for (di = 0; stash_bucketdir_at(disk, di, root, sizeof root,
+		    rel, sizeof rel) == 0; di++) {
+		stash_place_set(rel);
 		d = opendir(root);
-		if (d == NULL)
+		if (d == NULL) {
+			stash_place_set("");
 			continue;
+		}
 		while ((ent = readdir(d)) != NULL) {
 			char db[1100], bdir[1200];
 			stash_catalog *cat = NULL;
@@ -1160,7 +1184,10 @@ patrol_scan_idle(void)
 			stash_catalog_close(cat);
 		}
 		closedir(d);
+		stash_place_set("");
+		}
 	}
+	stash_place_set("");
 }
 
 static void *
@@ -1173,6 +1200,7 @@ convert_thread(void *arg)
 		int64_t idle = env_i64("OBJD_PATROL_INTERVAL", 3600);
 
 		pub_pace = stash_patrol_pace;
+		stash_place_set("");
 		if (patrol_case_empty())
 			did = 1;
 		else {

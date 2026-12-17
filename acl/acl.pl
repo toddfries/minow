@@ -253,9 +253,10 @@ sub load_sigv4 {
 # Leading 'A' so net does not treat this as a storage response.
 # $extra: { ak =>, method =>, path => } for the connection log line.
 sub reply_auth {
-    my ($ok, $msg, $extra) = @_;
+    my ($ok, $msg, $extra, $place) = @_;
     $msg //= "";
     $extra //= {};
+    $place //= "";
     my $label = $LOG_LABEL ne "" ? "$LOG_LABEL " : "";
     my $ak = $extra->{ak} // "-";
     if ($ok) {
@@ -265,7 +266,8 @@ sub reply_auth {
             . Stash::log_clean($extra->{method} // "-", 16) . " "
             . path_of($extra->{path}) . " ak=$ak\n";
     }
-    $IB->send(Stash::MSG_AUTH_REPLY, join("\0", "A", $ok ? "1" : "0", $msg)) == 1
+    $IB->send(Stash::MSG_AUTH_REPLY,
+        join("\0", "A", $ok ? "1" : "0", $msg, $place)) == 1
         or die "acl: imsg send: $!\n";
 }
 
@@ -406,5 +408,10 @@ sub decide_auth {
         reply_auth(0, "signature", \%logx);
         return;
     }
-    reply_auth(1, "", \%logx);
+    my $place = "";
+    if ($credentials{_global}) {
+        my $p = Stash::global_place($bucket);
+        $place = $p if defined $p && $p ne "";
+    }
+    reply_auth(1, "", \%logx, $place);
 }

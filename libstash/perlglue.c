@@ -107,6 +107,34 @@ static XS(xs_global_secret)
 	XSRETURN(1);
 }
 
+static XS(xs_place)
+{
+	dXSARGS;
+	const char *rel = "";
+
+	if (items != 1)
+		croak("Usage: Stash::place(rel)");
+	if (SvOK(ST(0)))
+		rel = SvPV_nolen(ST(0));
+	stash_place_set(rel);
+	XSRETURN_EMPTY;
+}
+
+static XS(xs_global_place)
+{
+	dXSARGS;
+	char rel[80];
+	int rc;
+
+	if (items != 1)
+		croak("Usage: Stash::global_place(bucket)");
+	rc = global_place(SvPV_nolen(ST(0)), rel, sizeof rel);
+	if (rc != 0)
+		XSRETURN_UNDEF;
+	ST(0) = sv_2mortal(newSVpv(rel, 0));
+	XSRETURN(1);
+}
+
 static XS(xs_global_permit)
 {
 	dXSARGS;
@@ -1330,6 +1358,8 @@ XS(boot_Stash)
 	newXS("Stash::global_import", xs_global_import, __FILE__);
 	newXS("Stash::global_secret", xs_global_secret, __FILE__);
 	newXS("Stash::global_permit", xs_global_permit, __FILE__);
+	newXS("Stash::global_place", xs_global_place, __FILE__);
+	newXS("Stash::place", xs_place, __FILE__);
 	newXS("Stash::global_ctl", xs_global_ctl, __FILE__);
 	newXS("Stash::wipe", xs_wipe, __FILE__);
 	newXS("Stash::patrol_totals", xs_patrol_totals, __FILE__);

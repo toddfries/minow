@@ -258,6 +258,7 @@ my $CTL_UID = 0;
 my $ctl_op;
 my $ctl_store = "";
 my $ctl_bucket = "";
+my $ctl_rel = "";
 my $ctl_err = "";
 my $ctl_sysctl_arg = "";
 my $ctl_stats_left = 0;
@@ -1377,8 +1378,12 @@ sub ctl_on_reply {
             ctl_finish($data);
             return;
         }
+        my $rel = "";
+        $rel = $1 if $data =~ /\Aok ([1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*)\z/;
+        $ctl_rel = $rel;
         my $st = storage_one();
-        if (!$st || !imsg_send($st, Stash::MSG_CTL, "mkbucket\0$ctl_bucket", -1)) {
+        if (!$st || !imsg_send($st, Stash::MSG_CTL,
+            "mkbucket\0$ctl_bucket\0$rel", -1)) {
             $ctl_op = "bucket-add-undo";
             $ctl_err = "err: storage";
             imsg_send($children{acl}, Stash::MSG_CTL,
@@ -1401,6 +1406,22 @@ sub ctl_on_reply {
     }
     if ($op eq "bucket-add-undo" && $src eq "acl") {
         ctl_finish($ctl_err);
+        return;
+    }
+    if ($op eq "bucket-rm-place" && $src eq "acl") {
+        if ($data !~ /\Aok\b/) {
+            ctl_finish($data);
+            return;
+        }
+        my $rel = "";
+        $rel = $1 if $data =~ /\Aok ([1-9][0-9]*\/[1-9][0-9]*\/[1-9][0-9]*)\z/;
+        my $st = storage_one();
+        if (!$st || !imsg_send($st, Stash::MSG_CTL,
+            "rmbucket\0$ctl_bucket\0$rel", -1)) {
+            ctl_finish("err: storage");
+            return;
+        }
+        $ctl_op = "bucket-rm-disk";
         return;
     }
     if ($op eq "bucket-rm-disk" && $src =~ /\Astorage/) {
@@ -1534,12 +1555,9 @@ sub ctl_dispatch {
     if (($w[0] // "") eq "bucket" && ($w[1] // "") eq "rm" && @w == 4) {
         $ctl_store = $w[2];
         $ctl_bucket = $w[3];
-        my $st = storage_one();
-        if (!$st || !imsg_send($st, Stash::MSG_CTL, "rmbucket\0$w[3]", -1)) {
-            return "err: storage\n";
-        }
-        $ctl_op = "bucket-rm-disk";
-        return undef;
+        my $ans = ctl_send_acl(join("\0", "bucket-place", $w[2], $w[3]));
+        $ctl_op = "bucket-rm-place" if !defined $ans;
+        return $ans;
     }
     return "err: unknown command\n";
 }

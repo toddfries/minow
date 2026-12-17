@@ -291,7 +291,16 @@ const char *stash_data_dir(void);
 int stash_ndisks(void);
 const char *stash_disk(int i);
 int stash_disk_index(const char *key);
-/* <disk>/buckets/<bucket>, <disk>/buckets/<bucket>/<key>, <disk>/dbs/<bucket>.db */
+/* Default store: <disk>/buckets/<bucket> and <disk>/dbs/<bucket>.db.
+ * Any other store, place "tid/sub/store": <disk>/tid/sub/store/<bucket>
+ * and <disk>/tid/sub/store-dbs/<bucket>.db. The place is per thread. */
+void stash_place_set(const char *rel);
+const char *stash_place_get(void);
+/* index 0 is the default store. Later indexes are other stores on disk. */
+int stash_dbdir_at(const char *disk, int index, char *dir, size_t dsz,
+    char *rel, size_t rsz);
+int stash_bucketdir_at(const char *disk, int index, char *dir, size_t dsz,
+    char *rel, size_t rsz);
 int stash_bucket_path(char *buf, size_t n, const char *disk, const char *bucket);
 int stash_object_path(char *buf, size_t n, const char *disk, const char *bucket,
     const char *key);

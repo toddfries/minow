@@ -41,13 +41,164 @@
 #include <openssl/md5.h>
 #include <openssl/sha.h>
 
+static __thread char place_rel[64];
+
+static int
+id_token(const char *s, const char **end)
+{
+    if (s == NULL || *s < '1' || *s > '9')
+        return 0;
+    s++;
+    while (*s >= '0' && *s <= '9')
+        s++;
+    *end = s;
+    return 1;
+}
+
+static int
+place_ok(const char *rel)
+{
+    const char *e;
+
+    if (rel == NULL || rel[0] == '\0')
+        return 1;
+    if (!id_token(rel, &e) || *e != '/')
+        return 0;
+    if (!id_token(e + 1, &e) || *e != '/')
+        return 0;
+    if (!id_token(e + 1, &e) || *e != '\0')
+        return 0;
+    return 1;
+}
+
+void
+stash_place_set(const char *rel)
+{
+    place_rel[0] = '\0';
+    if (rel == NULL || rel[0] == '\0' || !place_ok(rel))
+        return;
+    if (strlen(rel) >= sizeof place_rel)
+        return;
+    memcpy(place_rel, rel, strlen(rel) + 1);
+}
+
+const char *
+stash_place_get(void)
+{
+    return place_rel;
+}
+
+static int
+all_digits(const char *s)
+{
+    if (s == NULL || *s < '1' || *s > '9')
+        return 0;
+    s++;
+    while (*s >= '0' && *s <= '9')
+        s++;
+    return *s == '\0';
+}
+
+/* index 0 is <disk>/dbs or <disk>/buckets. Later indexes walk
+ * <disk>/<tid>/<sub>/<store> in readdir order. */
+static int
+store_dir_at(const char *disk, int index, int catalog, char *dir, size_t dsz,
+    char *rel, size_t rsz)
+{
+    DIR *td, *sd, *od;
+    struct dirent *te, *se, *oe;
+    int n = 0;
+    char tpath[1100], spath[1100];
+
+    if (disk == NULL || dir == NULL || rel == NULL || index < 0)
+        return -1;
+    if (index == 0) {
+        int k = snprintf(dir, dsz, catalog ? "%s/dbs" : "%s/buckets", disk);
+        if (k < 0 || (size_t)k >= dsz)
+            return -1;
+        rel[0] = '\0';
+        return 0;
+    }
+    td = opendir(disk);
+    if (td == NULL)
+        return -1;
+    while ((te = readdir(td)) != NULL) {
+        if (!all_digits(te->d_name))
+            continue;
+        if (snprintf(tpath, sizeof tpath, "%s/%s", disk, te->d_name) >=
+            (int)sizeof tpath)
+            continue;
+        sd = opendir(tpath);
+        if (sd == NULL)
+            continue;
+        while ((se = readdir(sd)) != NULL) {
+            if (!all_digits(se->d_name))
+                continue;
+            if (snprintf(spath, sizeof spath, "%s/%s", tpath, se->d_name) >=
+                (int)sizeof spath)
+                continue;
+            od = opendir(spath);
+            if (od == NULL)
+                continue;
+            while ((oe = readdir(od)) != NULL) {
+                int k;
+
+                if (!all_digits(oe->d_name))
+                    continue;
+                n++;
+                if (n != index)
+                    continue;
+                if (catalog)
+                    k = snprintf(dir, dsz, "%s/%s-dbs", spath, oe->d_name);
+                else
+                    k = snprintf(dir, dsz, "%s/%s", spath, oe->d_name);
+                if (k < 0 || (size_t)k >= dsz ||
+                    snprintf(rel, rsz, "%s/%s/%s", te->d_name, se->d_name,
+                    oe->d_name) >= (int)rsz) {
+                    closedir(od);
+                    closedir(sd);
+                    closedir(td);
+                    return -1;
+                }
+                closedir(od);
+                closedir(sd);
+                closedir(td);
+                return 0;
+            }
+            closedir(od);
+        }
+        closedir(sd);
+    }
+    closedir(td);
+    return -1;
+}
+
+int
+stash_dbdir_at(const char *disk, int index, char *dir, size_t dsz,
+    char *rel, size_t rsz)
+{
+    return store_dir_at(disk, index, 1, dir, dsz, rel, rsz);
+}
+
+int
+stash_bucketdir_at(const char *disk, int index, char *dir, size_t dsz,
+    char *rel, size_t rsz)
+{
+    return store_dir_at(disk, index, 0, dir, dsz, rel, rsz);
+}
+
 /* Internal: build paths */
 static int stash_multipart_path(char *buf, size_t buf_len, const char *data_dir,
                                 const char *bucket, const char *key,
                                 const char *upload_id, int part_number) {
+    char base[1024];
+    int n;
+
     (void)key;
-    int n = snprintf(buf, buf_len, "%s/buckets/%s/.multipart/%s/%d",
-        data_dir, bucket, upload_id, part_number);
+    if (stash_bucket_path(base, sizeof base, data_dir, bucket) != 0)
+        return -1;
+    n = snprintf(buf, buf_len, "%s/.multipart/%s/%d",
+        base, upload_id, part_number);
     if (n < 0 || (size_t)n >= buf_len) return -1;
     return 0;
 }
@@ -215,7 +366,10 @@ stash_bucket_path(char *buf, size_t n, const char *disk, const char *bucket)
 
     if (buf == NULL || disk == NULL || bucket == NULL)
         return -1;
-    k = snprintf(buf, n, "%s/buckets/%s", disk, bucket);
+    if (place_rel[0] != '\0')
+        k = snprintf(buf, n, "%s/%s/%s", disk, place_rel, bucket);
+    else
+        k = snprintf(buf, n, "%s/buckets/%s", disk, bucket);
     if (k < 0 || (size_t)k >= n)
         return -1;
     return 0;
@@ -229,7 +383,10 @@ stash_object_path(char *buf, size_t n, const char *disk, const char *bucket,
 
     if (buf == NULL || disk == NULL || bucket == NULL || key == NULL)
         return -1;
-    k = snprintf(buf, n, "%s/buckets/%s/%s", disk, bucket, key);
+    if (place_rel[0] != '\0')
+        k = snprintf(buf, n, "%s/%s/%s/%s", disk, place_rel, bucket, key);
+    else
+        k = snprintf(buf, n, "%s/buckets/%s/%s", disk, bucket, key);
     if (k < 0 || (size_t)k >= n)
         return -1;
     return 0;
@@ -242,7 +399,10 @@ stash_catalog_path(char *buf, size_t n, const char *disk, const char *bucket)
 
     if (buf == NULL || disk == NULL || bucket == NULL)
         return -1;
-    k = snprintf(buf, n, "%s/dbs/%s.db", disk, bucket);
+    if (place_rel[0] != '\0')
+        k = snprintf(buf, n, "%s/%s-dbs/%s.db", disk, place_rel, bucket);
+    else
+        k = snprintf(buf, n, "%s/dbs/%s.db", disk, bucket);
     if (k < 0 || (size_t)k >= n)
         return -1;
     return 0;
@@ -742,7 +902,41 @@ stash_mkbucket(const char *bucket)
         char path[1100], db[1100];
         struct stat st;
 
-        if (ensure_layout(disk_of(i)) != 0)
+        if (place_rel[0] != '\0') {
+            char parent[1100];
+            char *slash;
+            int k;
+
+            k = snprintf(parent, sizeof parent, "%s/%s", disk_of(i), place_rel);
+            if (k < 0 || (size_t)k >= sizeof parent)
+                return STASH_ERR_IO;
+            if (mkdir(parent, 0755) < 0 && errno != EEXIST) {
+                char partial[1100];
+                size_t L;
+
+                if (snprintf(partial, sizeof partial, "%s/", disk_of(i)) >=
+                    (int)sizeof partial)
+                    return STASH_ERR_IO;
+                slash = parent + strlen(disk_of(i)) + 1;
+                while ((slash = strchr(slash, '/')) != NULL) {
+                    *slash = '\0';
+                    if (mkdir(parent, 0755) < 0 && errno != EEXIST) {
+                        *slash = '/';
+                        return STASH_ERR_IO;
+                    }
+                    *slash = '/';
+                    slash++;
+                }
+                if (mkdir(parent, 0755) < 0 && errno != EEXIST)
+                    return STASH_ERR_IO;
+            }
+            k = snprintf(parent, sizeof parent, "%s/%s-dbs", disk_of(i),
+                place_rel);
+            if (k < 0 || (size_t)k >= sizeof parent)
+                return STASH_ERR_IO;
+            if (mkdir(parent, 0755) < 0 && errno != EEXIST)
+                return STASH_ERR_IO;
+        } else if (ensure_layout(disk_of(i)) != 0)
             return STASH_ERR_IO;
         if (stash_bucket_path(path, sizeof path, disk_of(i), bucket) != 0)
             return STASH_ERR_INVAL;
@@ -1364,8 +1558,12 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
     /* pid+time alone repeats for two uploads started in the same second
      * (rclone runs several at once); they then shared one directory. */
     /* Create multipart directory */
-    n = snprintf(mp_dir, sizeof(mp_dir), "%s/buckets/%s/.multipart",
-        disk_of(0), bucket);
+    {
+        char base[1024];
+        if (stash_bucket_path(base, sizeof base, disk_of(0), bucket) != 0)
+            goto bad;
+        n = snprintf(mp_dir, sizeof(mp_dir), "%s/.multipart", base);
+    }
     if (n < 0 || (size_t)n >= sizeof(mp_dir))
         goto bad;
     mkdir(mp_dir, 0755);
@@ -1374,8 +1572,13 @@ int stash_multipart_init(const char *bucket, const char *key, char **upload_id) 
     for (int tries = 0; ; tries++) {
         snprintf(*upload_id, 64, "upload-%d-%lld-%u", getpid(),
             (long long)time(NULL), mpu_seq++);
-        n = snprintf(mp_dir, sizeof(mp_dir), "%s/buckets/%s/.multipart/%s",
-            disk_of(0), bucket, *upload_id);
+        {
+            char base[1024];
+            if (stash_bucket_path(base, sizeof base, disk_of(0), bucket) != 0)
+                goto bad;
+            n = snprintf(mp_dir, sizeof(mp_dir), "%s/.multipart/%s",
+                base, *upload_id);
+        }
         if (n < 0 || (size_t)n >= sizeof(mp_dir))
             goto bad;
         if (mkdir(mp_dir, 0755) == 0)
@@ -1718,8 +1921,13 @@ int stash_multipart_abort(const char *bucket, const char *key,
     (void)key;
     if (!bucket_ok(bucket) || !upload_id_ok(upload_id))
         return STASH_ERR_INVAL;
-    n = snprintf(mp_dir, sizeof(mp_dir), "%s/buckets/%s/.multipart/%s",
-        disk_of(0), bucket, upload_id);
+    {
+        char base[1024];
+        if (stash_bucket_path(base, sizeof base, disk_of(0), bucket) != 0)
+            return STASH_ERR_INVAL;
+        n = snprintf(mp_dir, sizeof(mp_dir), "%s/.multipart/%s",
+            base, upload_id);
+    }
     if (n < 0 || (size_t)n >= sizeof(mp_dir))
         return STASH_ERR_INVAL;
     dir = opendir(mp_dir);
@@ -1830,8 +2038,13 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
         char done[1100];
         int n;
         struct stat st;
-        n = snprintf(done, sizeof done, "%s/buckets/%s/.multipart/done-%s",
-            disk_of(0), bucket, upload_id);
+        {
+            char base[1024];
+            n = -1;
+            if (stash_bucket_path(base, sizeof base, disk_of(0), bucket) == 0)
+                n = snprintf(done, sizeof done, "%s/.multipart/done-%s",
+                    base, upload_id);
+        }
         if (n > 0 && (size_t)n < sizeof done &&
             lstat(done, &st) == 0 && S_ISREG(st.st_mode)) {
             char etag[128];
@@ -1900,8 +2113,13 @@ int stash_multipart_complete_fd(const char *bucket, const char *key,
             snprintf(etag, sizeof etag, "complete");
         if (mpu_write_result(fd, bucket, key, etag) != 0)
             return STASH_ERR_IO;
-        n = snprintf(done, sizeof done, "%s/buckets/%s/.multipart/done-%s",
-            disk_of(0), bucket, upload_id);
+        {
+            char base[1024];
+            n = -1;
+            if (stash_bucket_path(base, sizeof base, disk_of(0), bucket) == 0)
+                n = snprintf(done, sizeof done, "%s/.multipart/done-%s",
+                    base, upload_id);
+        }
         if (n > 0 && (size_t)n < sizeof done &&
             (fp = fopen(done, "w")) != NULL) {
             fprintf(fp, "%s\n", etag);

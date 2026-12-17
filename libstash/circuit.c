@@ -117,6 +117,7 @@ struct cir_xfer {
 	char bucket[CIR_NAME];
 	char key[CIR_KEY];
 	char tag[20];
+	char place[64];
 	char ph[80];
 	char trailer[256];
 	char range[128];
@@ -291,12 +292,14 @@ hdr_unpack(const unsigned char *d, size_t n, int *op, int *hop,
 
 static int
 names_pack(unsigned char *dst, size_t cap, const char *a, const char *b,
-    const char *c, const void *raw, size_t rawlen, size_t *out)
+    const char *c, const char *place, const void *raw, size_t rawlen,
+    size_t *out)
 {
 	size_t la = a != NULL ? strlen(a) : 0;
 	size_t lb = b != NULL ? strlen(b) : 0;
 	size_t lc = c != NULL ? strlen(c) : 0;
-	size_t n = 6 + la + lb + lc + rawlen;
+	size_t lp = place != NULL ? strlen(place) : 0;
+	size_t n = 8 + la + lb + lc + lp + rawlen;
 	unsigned char *p;
 
 	if (n > cap)
@@ -305,9 +308,11 @@ names_pack(unsigned char *dst, size_t cap, const char *a, const char *b,
 	put_u16(p, (unsigned)la); p += 2;
 	put_u16(p, (unsigned)lb); p += 2;
 	put_u16(p, (unsigned)lc); p += 2;
+	put_u16(p, (unsigned)lp); p += 2;
 	if (la) { memcpy(p, a, la); p += la; }
 	if (lb) { memcpy(p, b, lb); p += lb; }
 	if (lc) { memcpy(p, c, lc); p += lc; }
+	if (lp) { memcpy(p, place, lp); p += lp; }
 	if (rawlen)
 		memcpy(p, raw, rawlen);
 	*out = n;
@@ -316,25 +321,27 @@ names_pack(unsigned char *dst, size_t cap, const char *a, const char *b,
 
 static int
 names_unpack(const unsigned char *src, size_t n, char *a, size_t asz,
-    char *b, size_t bsz, char *c, size_t csz, const unsigned char **raw,
-    size_t *rawlen)
+    char *b, size_t bsz, char *c, size_t csz, char *place, size_t psz,
+    const unsigned char **raw, size_t *rawlen)
 {
-	unsigned la, lb, lc;
+	unsigned la, lb, lc, lp;
 	size_t off;
 
-	if (n < 6)
+	if (n < 8)
 		return -1;
 	la = get_u16(src);
 	lb = get_u16(src + 2);
 	lc = get_u16(src + 4);
-	off = 6;
-	if (off + la + lb + lc > n)
+	lp = get_u16(src + 6);
+	off = 8;
+	if (off + la + lb + lc + lp > n)
 		return -1;
-	if (la + 1 > asz || lb + 1 > bsz || lc + 1 > csz)
+	if (la + 1 > asz || lb + 1 > bsz || lc + 1 > csz || lp + 1 > psz)
 		return -1;
 	memcpy(a, src + off, la); a[la] = '\0'; off += la;
 	memcpy(b, src + off, lb); b[lb] = '\0'; off += lb;
 	memcpy(c, src + off, lc); c[lc] = '\0'; off += lc;
+	memcpy(place, src + off, lp); place[lp] = '\0'; off += lp;
 	*raw = src + off;
 	*rawlen = n - off;
 	return 0;
@@ -584,11 +591,11 @@ xfer_fail(struct cir_xfer *x, int http, const char *code, const char *reason,
 	if (x->kind == 2)
 		get_done(x);
 	if (x->kind == 1 && x->bucket[0] != '\0') {
-		unsigned char pay[6 + CIR_NAME + CIR_KEY + 20];
+		unsigned char pay[8 + CIR_NAME + CIR_KEY + 64 + 20];
 		size_t names;
 
 		if (names_pack(pay, sizeof pay, x->bucket, x->key, x->tag,
-		    NULL, 0, &names) == 0)
+		    x->place, NULL, 0, &names) == 0)
 			send_op(x, OP_ABORT, 0, 0, pay, names);
 	}
 	if (!x->hdrs && x->fd >= 0) {
@@ -782,8 +789,8 @@ put_finish_send(struct cir_xfer *x)
 		xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 		return -1;
 	}
-	if (names_pack(pay, CIR_CHUNK, x->bucket, x->key, x->tag, NULL, 0,
-	    &names) != 0) {
+	if (names_pack(pay, CIR_CHUNK, x->bucket, x->key, x->tag, x->place,
+	    NULL, 0, &names) != 0) {
 		free(pay);
 		xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 		return -1;
@@ -831,8 +838,8 @@ put_progress(struct cir_xfer *x)
 	int rc;
 
 	if (x->phase == PH_HOLD && x->hold_len > 0) {
-		size_t cap = 6 + strlen(x->bucket) + strlen(x->key) +
-		    strlen(x->tag) + x->hold_len;
+		size_t cap = 8 + strlen(x->bucket) + strlen(x->key) +
+		    strlen(x->tag) + strlen(x->place) + x->hold_len;
 		unsigned char *pay = malloc(cap);
 		size_t names;
 
@@ -840,7 +847,7 @@ put_progress(struct cir_xfer *x)
 			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 			return;
 		}
-		if (names_pack(pay, cap, x->bucket, x->key, x->tag,
+		if (names_pack(pay, cap, x->bucket, x->key, x->tag, x->place,
 		    x->hold, x->hold_len, &names) != 0) {
 			free(pay);
 			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
@@ -913,13 +920,13 @@ get_send(struct cir_xfer *x)
 		return;
 	}
 	{
-		unsigned char pay[6 + CIR_NAME + CIR_KEY];
+		unsigned char pay[8 + CIR_NAME + CIR_KEY + 64];
 		size_t names;
 		uint32_t want = x->remain > CIR_CHUNK
 		    ? CIR_CHUNK : (uint32_t)x->remain;
 
 		if (names_pack(pay, sizeof pay, x->bucket, x->key, "",
-		    NULL, 0, &names) != 0) {
+		    x->place, NULL, 0, &names) != 0) {
 			xfer_fail(x, 500, NULL, "Internal Server Error", NULL);
 			return;
 		}
@@ -1197,19 +1204,20 @@ handle_frame(const unsigned char *msg, size_t n)
 	}
 	/* disk station */
 	{
-		char bucket[CIR_NAME], key[CIR_KEY], tag[20];
+		char bucket[CIR_NAME], key[CIR_KEY], tag[20], place[64];
 		const unsigned char *raw = NULL;
 		size_t rawlen = 0;
 
 		if (op == OP_WRITE || op == OP_READ || op == OP_FINISH ||
 		    op == OP_ABORT || op == OP_STAT) {
 			if (names_unpack(pay, paylen, bucket, sizeof bucket,
-			    key, sizeof key, tag, sizeof tag, &raw,
-			    &rawlen) != 0) {
+			    key, sizeof key, tag, sizeof tag, place,
+			    sizeof place, &raw, &rawlen) != 0) {
 				reply_frame(OP_ERR, xfer, offset, STASH_ERR_INVAL,
 				    0, NULL, 0);
 				return;
 			}
+			stash_place_set(place);
 		}
 		if (op == OP_WRITE) {
 			int rc = stash_circuit_pwrite(bucket, key, tag, raw,
@@ -1609,6 +1617,13 @@ start_common(int fd)
 	x->fd = fd;
 	x->progress = time(NULL);
 	snprintf(x->tag, sizeof x->tag, "%u", x->id);
+	{
+		const char *rel = stash_place_get();
+
+		x->place[0] = '\0';
+		if (rel != NULL && rel[0] != '\0')
+			snprintf(x->place, sizeof x->place, "%s", rel);
+	}
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl >= 0)
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -1707,7 +1722,7 @@ stash_circuit_start_get(int fd, const char *bucket, const char *key,
     const char *range)
 {
 	struct cir_xfer *x = start_common(fd);
-	unsigned char pay[6 + CIR_NAME + CIR_KEY];
+	unsigned char pay[8 + CIR_NAME + CIR_KEY + 64];
 	size_t names;
 
 	if (x == NULL)
@@ -1721,8 +1736,8 @@ stash_circuit_start_get(int fd, const char *bucket, const char *key,
 		snprintf(x->range, sizeof x->range, "%s", range);
 	x->kind = 2;
 	x->phase = PH_STAT;
-	if (names_pack(pay, sizeof pay, x->bucket, x->key, "", NULL, 0,
-	    &names) != 0 ||
+	if (names_pack(pay, sizeof pay, x->bucket, x->key, "", x->place,
+	    NULL, 0, &names) != 0 ||
 	    send_op(x, OP_STAT, 0, 0, pay, names) != 1) {
 		x->used = 0;
 		return -1;

@@ -33,6 +33,11 @@ int global_secret(const char *ak, char *buf, size_t buflen);
 /* 0 allow, 1 deny, -1 error. */
 int global_permit(const char *ak, const char *bucket, const char *method);
 
+/* 0 and rel is empty (default store, or no row) or "tid/sub/store".
+ * 1 when the bucket name is in more than one store. -1 on error.
+ * The uuid columns are not part of this string. */
+int global_place(const char *bucket, char *rel, size_t relsz);
+
 /* One control command, NUL-separated fields. Reply is written to out
  * and is never a secret. */
 int global_ctl(const char *cmd, size_t cmdlen, char *out, size_t outlen);

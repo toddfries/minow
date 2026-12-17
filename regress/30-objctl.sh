@@ -130,6 +130,7 @@ done
 code=$(signed PUT /imp/a.txt minow change-me "$WORK/body" "$WORK/put.out")
 echo "import-put $code"
 [ "$code" = "200" ] || fail "imported key PUT $code"
+[ -f "$DATA/buckets/imp/a.txt" ] || fail "default store object is not under buckets/"
 code=$(signed GET /imp/a.txt minow change-me "" "$WORK/get.out")
 echo "import-get $code"
 [ "$code" = "200" ] || fail "imported key GET $code"
@@ -202,6 +203,25 @@ oc subscription add default extra || fail "subscription add"
 oc store add extra st1 || fail "store add"
 oc store rm extra st1 || fail "store rm"
 oc subscription rm default extra || fail "subscription rm"
+
+# A store other than default gets its own directories. The ids are the
+# integer keys. The default tree is untouched.
+oc tenant add acme || fail "tenant acme"
+oc subscription add acme prod || fail "sub prod"
+oc store add prod east || fail "store east"
+oc bucket add east placed || fail "bucket placed"
+oc grant add "$AK" east readwrite || fail "grant east"
+code=$(signed PUT /placed/cat.jpg "$AK" "$SK" "$WORK/body" "$WORK/pl.out")
+echo "placed-put $code"
+[ "$code" = "200" ] || fail "placed PUT $code"
+found=$(find "$DATA" -type f -path '*/placed/cat.jpg')
+echo "placed path $found"
+echo "$found" | grep -q -E '/[0-9]+/[0-9]+/[0-9]+/placed/cat.jpg$' \
+    || fail "placed object is not under tid/sub/store"
+echo "$found" | grep -q '/buckets/' && fail "placed object landed in buckets/"
+catdb=$(find "$DATA" -type f -path '*-dbs/placed.db' | head -1)
+[ -n "$catdb" ] || fail "placed catalog is not in a store-dbs directory"
+[ ! -e "$DATA/buckets/placed" ] || fail "placed bucket dir was also created in buckets/"
 
 # Removing the new key denies it. The conf key still works.
 oc key rm "$AK" || fail "key rm"
