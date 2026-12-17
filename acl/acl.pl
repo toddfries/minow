@@ -213,6 +213,8 @@ sub load_conf {
         }
         $var =~ s/\s+\z//;
         $val =~ s/\A\s+//;
+        $val =~ s/\A"(.*)"\z/$1/s if $val =~ /\A".*"\z/s;
+        $val =~ s/\A'(.*)'\z/$1/s if $val =~ /\A'.*'\z/s;
         # user= and idle limits are read by the objd parent.
         next if $var eq "user" || $var eq "io_timeout"
             || $var eq "keepalive_idle" || $var eq "max_conns"

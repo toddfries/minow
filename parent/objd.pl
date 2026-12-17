@@ -119,6 +119,9 @@ sub read_conf_settings {
         next if !defined $val;
         $var =~ s/\s+\z//;
         $val =~ s/\A\s+//;
+        # listen="[::1]:9000" is the shell form of the same value.
+        $val =~ s/\A"(.*)"\z/$1/s if $val =~ /\A".*"\z/s;
+        $val =~ s/\A'(.*)'\z/$1/s if $val =~ /\A'.*'\z/s;
         $s{user} = $val if $var eq "user";
         $s{io_timeout} = $val if $var eq "io_timeout";
         $s{keepalive_idle} = $val if $var eq "keepalive_idle";

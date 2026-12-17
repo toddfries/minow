@@ -112,7 +112,7 @@ echo "ok: an empty OBJD_USER leaves user= in effect"
 # still wins when it is set.
 DD="$REGRESS_TMPDIR/fromconf"
 mkdir -p "$DD"
-printf 'credential=minow:change-me\nuser = %s\nlisten = 127.0.0.1:19022\ndata_dir = %s\nforeground = 1\n' \
+printf 'credential=minow:change-me\nuser = %s\nlisten = "[::1]:19022"\ndata_dir = %s\nforeground = 1\n' \
     "$ME" "$DD" > "$REGRESS_TMPDIR/conf-run"
 chmod 600 "$REGRESS_TMPDIR/conf-run"
 set +m
@@ -123,7 +123,7 @@ rc=0
 _pid=$!
 i=0
 while [ "$i" -lt 40 ]; do
-    grep -q "net: listening on 127.0.0.1:19022" "$out" 2>/dev/null && break
+    grep -q "net: listening on \\[::1\\]:19022" "$out" 2>/dev/null && break
     kill -0 "$_pid" 2>/dev/null || break
     i=$((i + 1))
     sleep 0.25
@@ -133,9 +133,10 @@ _stop() {
     kill -9 "$_pid" $_kids 2>/dev/null || true
     wait "$_pid" 2>/dev/null || true
 }
-grep -q "^Listen: 127.0.0.1:19022$" "$out" || { _stop; cat "$out" >&2; fail "listen= not used"; }
+grep -q "^Listen: \\[::1\\]:19022$" "$out" || { _stop; cat "$out" >&2; fail "listen= not used"; }
 grep -q "^Data dir: $DD\$" "$out" || { _stop; cat "$out" >&2; fail "data_dir= not used"; }
-grep -q "net: listening on 127.0.0.1:19022" "$out" || { _stop; cat "$out" >&2; fail "foreground=1 did not keep net's log"; }
+grep -q "net: listening on \\[::1\\]:19022" "$out" || { _stop; cat "$out" >&2; fail "foreground=1 did not keep net's log"; }
+grep -q 'bad OBJD_LISTEN' "$out" && { _stop; cat "$out" >&2; fail "quotes stayed on listen="; }
 _stop
 echo "ok: listen, data_dir, and foreground come from the configuration file"
 
