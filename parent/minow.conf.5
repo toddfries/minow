@@ -54,21 +54,20 @@ is reported on standard error and skipped.
 
 .Ic credential ,
 .Ic user ,
+.Ic listen ,
+.Ic data_dir ,
+.Ic foreground ,
 .Ic io_timeout ,
-.Ic keepalive_idle
-and
+.Ic keepalive_idle ,
 .Ic max_conns
-are read from the file today.
+and
+.Ic sock_buf
+are read from the file.
 It is read by the access control process while it still runs as root,
 before it drops privileges, so the file can be
 .Dq -rw------- root .
-The other settings listed below are documented for the planned
-configuration reader and are
-.Em not
-read from the file yet; set them with the
-.Ev OBJD_*
-environment variables described in
-.Sx ENVIRONMENT .
+An environment variable overrides the same setting in this file.
+A command-line option, once one is wired up, overrides both.
 .Pp
 .Bl -tag -width OBJD_POOL_COUNT
 .It Ic credential = Ar accesskey:secret
@@ -118,26 +117,27 @@ not a smaller size.
 Overridden by
 .Ev OBJD_SOCKBUF .
 Default: 2097152
-.El
-.Pp
-The following settings are documented for the planned configuration
-reader.
-Except
-.Ic user ,
-.Ic io_timeout ,
-.Ic keepalive_idle ,
-.Ic max_conns ,
-and
-.Ic sock_buf ,
-they are
-.Em not yet read
-from the file; putting one there only logs an unknown variable.
-The defaults shown are the ones objd uses when the environment variable is
-not set.
-.Bl -tag -width OBJD_POOL_COUNT
 .It Ic listen = Ar address:port
 Listen address and port.
+An IPv6 address is written in brackets:
+.Dl listen = [::1]:9000
+Overridden by
+.Ev OBJD_LISTEN .
 Default: 127.0.0.1:9000
+.It Ic data_dir = Ar path
+Root directory for bucket data.
+Several directories, separated by colons, are mirrors.
+Overridden by
+.Ev OBJD_DATA_DIR .
+Default: /var/minow
+.It Ic foreground = Ar 0|1
+.Ic 1
+runs in the foreground.
+.Ic 0
+or an absent line daemonizes.
+Overridden by
+.Ev OBJD_FOREGROUND .
+Default: 0
 .It Ic user = Ar username
 Unprivileged user for child processes.
 Read by the objd parent.
@@ -147,29 +147,34 @@ overridden by a command-line option once one is wired up
 .Pq Fl u
 is proposed and awaits approval.
 Default: _stash
-.It Ic data_dir = Ar path
-Root directory for bucket data.
-Default: /var/minow
 .It Ic buf_size = Ar bytes
 Buffer pool buffer size.
-Default: 65536
+Not read from this file yet. Set
+.Ev OBJD_BUF_SIZE .
+Default: 262144
 .It Ic pool_count = Ar count
 Buffer pool count.
+Not read from this file yet. Set
+.Ev OBJD_POOL_COUNT .
 Default: 128
 .It Ic fsync_data = Ar 0|1
 Fsync after each write.
+Not read from this file yet. Set
+.Ev OBJD_FSYNC_DATA .
 Default: 1
 .El
 .Sh EXAMPLES
 .Pp
 .Dl # /etc/minow/minow.conf
+.Dl listen = [::1]:9000
+.Dl user = _stash
+.Dl data_dir = /var/minow
+.Dl foreground = 1
 .Dl credential = AKIAEXAMPLE:long-random-secret
 .Dl credential = backup:another-secret
 .Sh ENVIRONMENT
 The daemon reads these environment variables.
-They are the only way to set everything except
-.Ic credential
-at present.
+Each one overrides the same setting in the configuration file.
 .Bl -tag -width OBJD_POOL_COUNT
 .It Ev OBJD_CONF
 Path of the configuration file.

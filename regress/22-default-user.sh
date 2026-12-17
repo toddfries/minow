@@ -108,6 +108,46 @@ rc=0
 [ "$(user_line "$out")" = "$ME" ] || { cat "$out" >&2; fail "empty OBJD_USER: got '$(user_line "$out")', want $ME"; }
 echo "ok: an empty OBJD_USER leaves user= in effect"
 
+# listen, data_dir, and foreground come from the file. The environment
+# still wins when it is set.
+DD="$REGRESS_TMPDIR/fromconf"
+mkdir -p "$DD"
+printf 'credential=minow:change-me\nuser = %s\nlisten = 127.0.0.1:19022\ndata_dir = %s\nforeground = 1\n' \
+    "$ME" "$DD" > "$REGRESS_TMPDIR/conf-run"
+chmod 600 "$REGRESS_TMPDIR/conf-run"
+set +m
+rc=0
+(unset OBJD_USER OBJD_LISTEN OBJD_DATA_DIR OBJD_FOREGROUND
+ env OBJD_CONF="$REGRESS_TMPDIR/conf-run" OBJD_STARTUP_TIMEOUT=8 \
+    perl parent/objd.pl) >"$out" 2>&1 &
+_pid=$!
+i=0
+while [ "$i" -lt 40 ]; do
+    grep -q "net: listening on 127.0.0.1:19022" "$out" 2>/dev/null && break
+    kill -0 "$_pid" 2>/dev/null || break
+    i=$((i + 1))
+    sleep 0.25
+done
+_stop() {
+    _kids=$(pgrep -P "$_pid" 2>/dev/null || true)
+    kill -9 "$_pid" $_kids 2>/dev/null || true
+    wait "$_pid" 2>/dev/null || true
+}
+grep -q "^Listen: 127.0.0.1:19022$" "$out" || { _stop; cat "$out" >&2; fail "listen= not used"; }
+grep -q "^Data dir: $DD\$" "$out" || { _stop; cat "$out" >&2; fail "data_dir= not used"; }
+grep -q "net: listening on 127.0.0.1:19022" "$out" || { _stop; cat "$out" >&2; fail "foreground=1 did not keep net's log"; }
+_stop
+echo "ok: listen, data_dir, and foreground come from the configuration file"
+
+rc=0
+(unset OBJD_USER
+ env OBJD_FOREGROUND=1 OBJD_LISTEN=not-an-address \
+    OBJD_DATA_DIR="$REGRESS_TMPDIR/data" OBJD_CONF="$REGRESS_TMPDIR/conf-run" \
+    OBJD_STARTUP_TIMEOUT=5 perl parent/objd.pl) >"$out" 2>&1 || rc=$?
+grep -q "^Listen: not-an-address$" "$out" || { cat "$out" >&2; fail "OBJD_LISTEN did not override listen="; }
+grep -q "^Data dir: $REGRESS_TMPDIR/data\$" "$out" || { cat "$out" >&2; fail "OBJD_DATA_DIR did not override data_dir="; }
+echo "ok: OBJD_LISTEN and OBJD_DATA_DIR override the configuration file"
+
 # The chosen user reaches the children: a conf user that is not us and
 # we are not root -> refused before any child starts.
 if [ "$(id -u)" -ne 0 ]; then

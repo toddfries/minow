@@ -211,7 +211,11 @@ sub load_conf {
         # user= and idle limits are read by the objd parent.
         next if $var eq "user" || $var eq "io_timeout"
             || $var eq "keepalive_idle" || $var eq "max_conns"
-            || $var eq "sock_buf";
+            || $var eq "sock_buf" || $var eq "listen"
+            || $var eq "data_dir" || $var eq "foreground"
+            || $var eq "patrol_bps" || $var eq "patrol_iops"
+            || $var eq "patrol_interval" || $var eq "patrol_verify_days"
+            || $var eq "patrol_scan_interval";
         if ($var ne "credential") {
             print STDERR "acl: $path:$n: unknown variable '$var', ignored\n";
             next;

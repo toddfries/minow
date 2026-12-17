@@ -74,8 +74,8 @@ sub abs_path_of {
 
 # Relative paths become absolute before chdir("/").
 my $CONF_FH;
-my $foreground = $ENV{OBJD_FOREGROUND} // 0;
-my $DAEMON = (defined $foreground && $foreground ne "" && $foreground ne "0") ? 0 : 1;
+my $foreground;
+my $DAEMON;
 
 # Daemon mode: the parent's and the children's stderr is a pipe that the
 # parent reads and forwards to the log child (MSG_LOG), which sends it to
@@ -86,7 +86,7 @@ my @err_pending;       # lines waiting for a log child that is not ready
 my $ERR_PENDING_MAX = 1000;
 my $CONF_PATH = abs_path_of($ENV{OBJD_CONF} // "/etc/minow/minow.conf");
 $ENV{OBJD_CONF} = $CONF_PATH;
-my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
+my $LISTEN_ADDR;
 # Setting precedence (Todd, 2026-12-07): the configuration file first,
 # overridden by the environment, overridden by command-line arguments
 # once those are wired up. A source that is unset or empty does not
@@ -129,6 +129,9 @@ sub read_conf_settings {
         $s{patrol_interval} = $val if $var eq "patrol_interval";
         $s{patrol_verify_days} = $val if $var eq "patrol_verify_days";
         $s{patrol_scan_interval} = $val if $var eq "patrol_scan_interval";
+        $s{listen} = $val if $var eq "listen";
+        $s{data_dir} = $val if $var eq "data_dir";
+        $s{foreground} = $val if $var eq "foreground";
     }
     seek($CONF_FH, 0, 0);
     return %s;
@@ -136,8 +139,15 @@ sub read_conf_settings {
 my %CONF = read_conf_settings();
 my $CLI_USER;    # TODO(cli): -u, awaiting Todd's OK
 my $USER = setting_pick($CLI_USER, $ENV{OBJD_USER}, $CONF{user}, "_stash");
+$foreground = setting_pick(undef, $ENV{OBJD_FOREGROUND}, $CONF{foreground}, 0);
+$DAEMON = (defined $foreground && $foreground ne "" && $foreground ne "0") ? 0 : 1;
+$LISTEN_ADDR = setting_pick(undef, $ENV{OBJD_LISTEN}, $CONF{listen},
+    "127.0.0.1:9000");
+# net reads the listen address from the environment it inherits.
+$ENV{OBJD_LISTEN} = $LISTEN_ADDR;
 my $DATA_DIR = join(":", map { abs_path_of($_) }
-    grep { $_ ne "" } split(/:/, $ENV{OBJD_DATA_DIR} // "/var/minow"));
+    grep { $_ ne "" } split(/:/, setting_pick(undef, $ENV{OBJD_DATA_DIR},
+    $CONF{data_dir}, "/var/minow")));
 # 256 KiB copy chunks. The pool pre-allocates 16 and grows on demand,
 # so this is not 128 full buffers at startup.
 my $BUF_SIZE = $ENV{OBJD_BUF_SIZE} // 262144;

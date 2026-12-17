@@ -114,18 +114,29 @@ socket and exit.
 .Pp
 When run as a daemon, the first process waits until every child reported
 ready and only then exits 0. If a child fails to start (bad
-.Ev OBJD_LISTEN ,
-port in use, unusable data directory) it exits non-zero with a message on
-stderr and nothing is left running. The daemon uses absolute paths, changes
-to /, sets umask 077 and points stdin, stdout and stderr at /dev/null; run
-with
-.Ev OBJD_FOREGROUND
+.Ic listen
+address, port in use, unusable data directory) it exits non-zero with a
+message on stderr and nothing is left running. The daemon uses absolute
+paths, changes to /, sets umask 077 and points stdin, stdout and stderr
+at /dev/null; set
+.Ic foreground
+to 1 in
+.Xr minow.conf 5 ,
+or
+.Ev OBJD_FOREGROUND ,
 to see the children's messages.
 .Pp
-There are no command-line options.  To stay in the foreground (for
-debugging), set
-.Ev OBJD_FOREGROUND
-to 1.
+There are no command-line options.
+.Ic listen ,
+.Ic user ,
+.Ic data_dir
+and
+.Ic foreground
+come from
+.Xr minow.conf 5 .
+The matching
+.Ev OBJD_*
+variable overrides the file.
 .Sh ENVIRONMENT
 .Bl -tag -width OBJD_LISTEN
 .It Ev OBJD_LISTEN
