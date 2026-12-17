@@ -188,18 +188,18 @@ vi /etc/minow/minow.conf
 ```
 
 acl reads the file as root before it drops privileges and imports each
-line into the global database if that access key is not already there.
-`objctl key add` inserts a key while objd is running. If the file is
-missing or has no `credential=`, every request is refused until a key
-is added; there is no default key. A file readable by group or other
-gets a warning on stderr. Use the same `access_key_id` and
+`credential=` line into the global database if that access key is not
+already there. After that import the line can be removed. A restart
+with no `credential=` lines still uses the keys in the database.
+`objctl key add` inserts a key while objd is running. Requests are
+refused only when both the file and the database have no key. There is
+no built-in default key. A file readable by group or other gets a
+warning on stderr. Use the same `access_key_id` and
 `secret_access_key` in the rclone section above.
 `regress/minow.conf` holds the test key (`minow` / `change-me`) that the
 regress scripts pass through `OBJD_CONF`.
-
-Only `credential=` is read from the file so far. Every key has full
-access. The other settings in `minow.conf(5)` are not read yet; use the
-`OBJD_*` environment variables.
+`listen`, `user`, `data_dir`, and `foreground` are also read from the
+file. The matching `OBJD_*` variable overrides them.
 
 ## Regress
 

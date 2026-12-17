@@ -91,6 +91,11 @@ if ($credentials{_global} && $global_db ne "") {
 }
 ObjdPriv::drop_privileges($user, "acl");
 
+if (!%credentials) {
+    print STDERR "acl: no keys in the configuration file or the global "
+        . "database; denying every request\n";
+}
+
 print STDERR "acl: started\n";
 
 # %credentials (access key -> secret) comes from load_conf above.
@@ -186,7 +191,7 @@ sub load_conf {
     if (defined $cfd && $cfd =~ /\A[0-9]+\z/ && open($fh, "<&=", $cfd)) {
         seek($fh, 0, 0);
     } elsif (!open($fh, "<", $path)) {
-        print STDERR "acl: cannot read $path: $!; denying every request\n";
+        print STDERR "acl: cannot read $path: $!\n";
         return %cred;
     }
     my @st = stat($fh);
@@ -232,7 +237,7 @@ sub load_conf {
     }
     close($fh);
     if (!%cred) {
-        print STDERR "acl: no credential= in $path; denying every request\n";
+        print STDERR "acl: no credential= in $path\n";
     } else {
         print STDERR "acl: loaded " . scalar(keys %cred)
             . " credential(s) from $path\n";

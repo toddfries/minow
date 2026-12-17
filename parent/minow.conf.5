@@ -83,9 +83,13 @@ The access key may not contain
 or white space.
 The variable may be repeated to allow more than one key.
 All keys have full access; there are no per-key permissions yet.
-If the file is missing or holds no valid
-.Ic credential ,
-every request is refused.
+Each line is imported into the global database on startup when that
+access key is not already there.
+After that import, the line is not required.
+A later start with no
+.Ic credential
+lines still accepts keys stored in the database.
+Requests are refused when both the file and the database have no key.
 There is no built-in default key.
 A warning is logged if the file is group or world accessible.
 .It Ic io_timeout = Ar seconds
