@@ -2,6 +2,8 @@
 *.o
 *.obj
 *.d
+!etc/rc.d/
+!etc/rc.d/objd
 *.core
 *.core.*
 
@@ -9,9 +11,9 @@
 obj/
 */obj/
 
-# Built binaries (not in source tree)
-objd
-stashctl
+# Built binaries at the repo root, not the rc script.
+/objd
+/stashctl
 net/net
 acl/acl
 storage/storage
@@ -37,4 +39,12 @@ ai.sh
 
 # Backup files
 *.bak
-*~ai-new.sh
+*~
+
+# perl Makefile.PL output. The BSD Makefile stays.
+Makefile.perl
+MYMETA.yml
+MYMETA.json
+blib/
+pm_to_blib
+ai-new.sh

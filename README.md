@@ -142,6 +142,34 @@ rclone check testdata/ minow:regress/
 
 If rclone is unhappy, objd is wrong. `warp` comes after this is boring.
 
+## Install
+
+The BSD makefiles stay the way the tree is built during development.
+`Makefile.PL` installs that build under a prefix. It writes
+`Makefile.perl`, not `Makefile`.
+
+```
+perl Makefile.PL PREFIX=/usr/local
+make -f Makefile.perl
+make -f Makefile.perl install
+```
+
+`PREFIX` defaults to Perl's site prefix (`/usr/local` on OpenBSD).
+`DESTDIR` is honored, for a staged install.
+
+| Path | What |
+|---|---|
+| `sbin/objd` | parent daemon |
+| `bin/stashctl`, `bin/minowctl` | admin tools |
+| `libexec/objd/` | net, acl, storage, shuttle, log, and `StashSig.so` |
+| `lib/minow/stashglue.so` | C library loaded by `Stash.pm` |
+| `lib/libstash.a`, `include/minow/` | the C library and headers |
+| `man/man8/objd.8`, `man/man8/stashctl.8`, `man/man5/minow.conf.5` | manuals |
+| Perl site library | `Stash.pm`, `ObjdPriv.pm` |
+| `/etc/rc.d/objd` | rc script, daemon path set from `PREFIX` |
+
+`/etc/minow.conf` is not installed. Create it by hand, mode 0600, root.
+
 ## Authentication
 
 Requests must be signed with AWS SigV4. The keys come from

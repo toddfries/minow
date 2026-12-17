@@ -1,4 +1,5 @@
 package Stash;
+our $VERSION = '0.1.0';
 # Copyright (c) 2025 Todd T. Fries <todd@fries.net>
 #
 # Permission to use, copy, modify, and distribute this software for any
@@ -31,6 +32,8 @@ sub load {
         for my $c (
             "libstash/obj/stashglue.so",
             "$base/../libstash/obj/stashglue.so",
+            "$base/auto/Stash/stashglue.so",
+            "$base/../lib/minow/stashglue.so",
             "/usr/local/lib/minow/stashglue.so",
         ) {
             if (-f $c) {

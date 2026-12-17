@@ -273,7 +273,8 @@ sub find_script {
     my @cand;
     push @cand, "$ENV{OBJD_LIBEXEC}/$name" if defined $ENV{OBJD_LIBEXEC};
     push @cand, "$Bin/../$name/$name.pl", "$Bin/../../$name/$name.pl",
-        "$name/$name.pl", "/usr/local/libexec/objd/$name",
+        "$name/$name.pl", "$Bin/../libexec/objd/$name",
+        "/usr/local/libexec/objd/$name",
         "/usr/libexec/objd/$name";
     for my $c (@cand) {
         next unless -f $c;
