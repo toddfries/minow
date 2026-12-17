@@ -51,9 +51,9 @@ BEGIN {
 }
 use Stash;
 use ObjdPriv;
-use Socket qw(AF_UNIX SOCK_STREAM MSG_DONTWAIT);
+use Socket qw(AF_UNIX SOCK_STREAM SOL_SOCKET MSG_DONTWAIT pack_sockaddr_un);
 use IO::Handle;
-use Fcntl qw(F_SETFD F_GETFL F_SETFL O_NONBLOCK);
+use Fcntl qw(F_SETFD F_GETFL F_SETFL O_NONBLOCK O_CREAT O_EXCL O_WRONLY);
 use Cwd ();
 use FindBin qw($Bin);
 use Time::HiRes ();
@@ -84,7 +84,7 @@ my ($ERR_R, $ERR_W);
 my $err_buf = "";
 my @err_pending;       # lines waiting for a log child that is not ready
 my $ERR_PENDING_MAX = 1000;
-my $CONF_PATH = abs_path_of($ENV{OBJD_CONF} // "/etc/minow.conf");
+my $CONF_PATH = abs_path_of($ENV{OBJD_CONF} // "/etc/minow/minow.conf");
 $ENV{OBJD_CONF} = $CONF_PATH;
 my $LISTEN_ADDR = $ENV{OBJD_LISTEN} // "127.0.0.1:9000";
 # Setting precedence (Todd, 2026-12-07): the configuration file first,
@@ -238,6 +238,46 @@ my ($starting, $shutting_down) = (1, 0);
 # AUTH requests forwarded to acl that net has not seen an answer to, and
 # replies still to come for a net that has since been restarted.
 my ($auth_pending, $auth_discard) = (0, 0);
+my $CTL_SOCK;
+my $MASTER_FH;
+my $STATE_DIR;
+my %SYSCTL = (
+    "objd.net.requests" => 0,
+    "objd.net.denied" => 0,
+    "objd.net.accepts" => 0,
+    "objd.store.puts" => 0,
+    "objd.store.gets" => 0,
+    "objd.store.bytes_in" => 0,
+    "objd.store.bytes_out" => 0,
+    "objd.patrol.files" => 0,
+    "objd.patrol.bytes" => 0,
+);
+my $ctl_client;
+my $ctl_buf = "";
+my $CTL_UID = 0;
+my $ctl_op;
+my $ctl_store = "";
+my $ctl_bucket = "";
+my $ctl_err = "";
+my $ctl_sysctl_arg = "";
+my $ctl_stats_left = 0;
+my %ctl_stats;
+my %SYSCTL_NAME = map { $_ => 1 } qw(
+    objd.proc.parent.pid
+    objd.proc.net.pid
+    objd.proc.acl.pid
+    objd.proc.storage.count
+    objd.proc.shuttle.count
+    objd.net.accepts
+    objd.net.requests
+    objd.net.denied
+    objd.store.puts
+    objd.store.gets
+    objd.store.bytes_in
+    objd.store.bytes_out
+    objd.patrol.files
+    objd.patrol.bytes
+);
 
 # Signal handlers only set flags; the main loop acts on them, so a signal
 # never changes %children while the loop is reading it.
@@ -317,6 +357,15 @@ sub launch_child {
             fcntl($keep_conf, F_SETFD, 0) or POSIX::_exit(127);
             $ENV{OBJD_CONF_FD} = 3;
             $first_close = 4;
+            if ($MASTER_FH) {
+                my $mfd = fileno($MASTER_FH);
+                if ($mfd != 4) {
+                    POSIX::dup2($mfd, 4) or POSIX::_exit(127);
+                }
+                fcntl($MASTER_FH, F_SETFD, 0);
+                $ENV{OBJD_MASTER_FD} = 4;
+                $first_close = 5;
+            }
         } else {
             delete $ENV{OBJD_CONF_FD};
         }
@@ -702,6 +751,7 @@ sub route_message {
         return;
     }
     if ($src_name eq "net" && $type == Stash::MSG_AUTH_REQ) {
+        $SYSCTL{"objd.net.requests"}++;
         if (forward($children{acl}, Stash::MSG_AUTH_REQ, $data, -1, "acl")) {
             $auth_pending++;
         } else {
@@ -711,7 +761,20 @@ sub route_message {
         POSIX::close($fd) if $fd >= 0;
         return;
     }
+    if ($type == Stash::MSG_CTL) {
+        ctl_on_reply($src_name, $data);
+        if (defined $data && $data ne "") {
+            Stash::wipe($data);
+        }
+        POSIX::close($fd) if $fd >= 0;
+        return;
+    }
     if ($src_name eq "acl" && $type == Stash::MSG_AUTH_REPLY) {
+        if (defined $data) {
+            my @af = split /\0/, $data, 3;
+            $SYSCTL{"objd.net.denied"}++
+                if ($af[0] // "") eq "A" && ($af[1] // "") eq "0";
+        }
         if ($auth_discard > 0) {
             # Answer to a request of a net that was since restarted.
             $auth_discard--;
@@ -923,6 +986,8 @@ sub service_children {
             if $children{$name}{ib}->queuelen > 0;
     }
     vec($rin, fileno($ERR_R), 1) = 1 if $ERR_R;
+    vec($rin, fileno($CTL_SOCK), 1) = 1 if $CTL_SOCK && !$ctl_client;
+    vec($rin, fileno($ctl_client), 1) = 1 if $ctl_client;
     my $n = select($rin, $win, undef, $wait);
     # select returns -1 (not undef) on error, e.g. EINTR from a signal.
     if (!defined $n || $n < 0) {
@@ -930,6 +995,38 @@ sub service_children {
         die "select: $!";
     }
     collect_stderr() if $ERR_R && vec($rin, fileno($ERR_R), 1);
+    if ($CTL_SOCK && !$ctl_client && vec($rin, fileno($CTL_SOCK), 1)) {
+        my $cli;
+        accept($cli, $CTL_SOCK);
+        if ($cli) {
+            if (!ctl_peer_ok($cli)) {
+                print STDERR "objd: ctl peer refused\n";
+                close $cli;
+            } else {
+                $ctl_client = $cli;
+                $ctl_buf = "";
+                $ctl_op = undef;
+            }
+        }
+    }
+    if ($ctl_client && vec($rin, fileno($ctl_client), 1)) {
+        my $n = sysread($ctl_client, my $b, 4096);
+        if (!defined $n || $n == 0) {
+            close $ctl_client;
+            $ctl_client = undef;
+            $ctl_buf = "";
+        } else {
+            $ctl_buf .= $b;
+            if ((my $i = index($ctl_buf, "\n")) >= 0) {
+                my $line = substr($ctl_buf, 0, $i + 1, "");
+                my $ans = ctl_handle_line($line);
+                Stash::wipe($ctl_buf) if $ctl_buf eq "";
+                if (defined $ans) {
+                    ctl_finish($ans);
+                }
+            }
+        }
+    }
     flush_log_pending();
     for my $name (@names) {
         my $ch = $children{$name} or next;
@@ -1007,6 +1104,7 @@ sub build_config {
         "sock_buf=$SOCK_BUF",
         "shuttles=$SHUTTLES",
         "syslog=" . ($DAEMON ? 1 : 0),
+        "state_dir=" . ($STATE_DIR // ""),
         ""
     );
 }
@@ -1095,7 +1193,360 @@ sub handshake_send {
     close $hs;
 }
 
+sub prepare_state {
+    my ($first) = split /:/, $DATA_DIR;
+    mkdir $first, 0755 unless -d $first;
+    $STATE_DIR = $ENV{OBJD_STATE_DIR} // "$first/_objd";
+    mkdir $STATE_DIR, 0700 unless -d $STATE_DIR;
+    if ($> == 0) {
+        my @pw = getpwnam($USER);
+        chown $pw[2], $pw[3], $STATE_DIR if @pw;
+    }
+    my $kpath = $ENV{OBJD_MASTER_KEY} // "";
+    if ($kpath eq "") {
+        if ($> == 0) {
+            mkdir "/etc/minow", 0755;
+            mkdir "/etc/minow/private", 0700;
+            $kpath = "/etc/minow/private/master.key";
+        } else {
+            $kpath = "$STATE_DIR/master.key";
+        }
+    }
+    if (!-e $kpath) {
+        sysopen(my $w, $kpath, O_CREAT | O_EXCL | O_WRONLY, 0400)
+            or die "objd: master key $kpath: $!\n";
+        open(my $u, "<", "/dev/urandom") or die "objd: urandom: $!\n";
+        my $rnd = "";
+        my $n = read($u, $rnd, 32);
+        die "objd: urandom short\n" if !defined $n || $n != 32;
+        print $w $rnd or die "objd: master key write: $!\n";
+        close $w;
+        Stash::wipe($rnd);
+        close $u;
+    }
+    chmod 0400, $kpath;
+    open($MASTER_FH, "<", $kpath) or die "objd: master key $kpath: $!\n";
+}
+
+sub listen_ctl {
+    my $path = $ENV{OBJD_CTL_SOCK} // "";
+    if ($path eq "") {
+        if ($> == 0) {
+            mkdir "/var/run/objd", 0755;
+            $path = "/var/run/objd/ctl.sock";
+        } else {
+            $path = "$STATE_DIR/ctl.sock";
+        }
+    }
+    unlink $path if -S $path;
+    socket($CTL_SOCK, AF_UNIX, SOCK_STREAM, 0) or die "objd: ctl socket: $!\n";
+    bind($CTL_SOCK, pack_sockaddr_un($path)) or die "objd: ctl bind $path: $!\n";
+    listen($CTL_SOCK, 8) or die "objd: ctl listen: $!\n";
+    $CTL_UID = $>;
+    if ($> == 0) {
+        my @pw = getpwnam($USER);
+        if (@pw) {
+            chown $pw[2], $pw[3], $path;
+            $CTL_UID = $pw[2];
+        }
+    }
+    chmod 0600, $path;
+}
+
+sub sysctl_text {
+    my ($name, $extra) = @_;
+    my %all = %SYSCTL;
+    $all{"objd.proc.parent.pid"} = $$;
+    $all{"objd.proc.net.pid"} //= 0;
+    $all{"objd.proc.acl.pid"} //= 0;
+    $all{"objd.proc.storage.count"} //= 0;
+    $all{"objd.proc.shuttle.count"} //= 0;
+    for my $child (sort keys %children) {
+        my $pid = $children{$child}{pid} // 0;
+        if ($child eq "net") {
+            $all{"objd.proc.net.pid"} = $pid;
+        } elsif ($child eq "acl") {
+            $all{"objd.proc.acl.pid"} = $pid;
+        } elsif ($child =~ /^storage/) {
+            $all{"objd.proc.storage.count"} =
+                ($all{"objd.proc.storage.count"} // 0) + 1;
+        } elsif ($child =~ /^shuttle/) {
+            $all{"objd.proc.shuttle.count"} =
+                ($all{"objd.proc.shuttle.count"} // 0) + 1;
+        }
+    }
+    if ($extra) {
+        $all{$_} = $extra->{$_} for keys %$extra;
+    }
+    if (!defined $name || $name eq "") {
+        return join("", map { "$_=$all{$_}\n" } sort keys %SYSCTL_NAME);
+    }
+    return undef if !$SYSCTL_NAME{$name};
+    return "$name=" . ($all{$name} // 0) . "\n";
+}
+
+# SO_PEERCRED. uid 0 or the uid objd dropped to.
+sub ctl_peer_ok {
+    my ($fh) = @_;
+    my $cred = getsockopt($fh, SOL_SOCKET, 0x1022);
+    return 0 if !defined $cred || length($cred) < 12;
+    my ($uid) = unpack("I", $cred);
+    return $uid == 0 || $uid == $CTL_UID;
+}
+
+sub ctl_finish {
+    my ($ans) = @_;
+    $ans = "" if !defined $ans;
+    $ans .= "\n" if $ans !~ /\n\z/;
+    if ($ctl_client) {
+        syswrite($ctl_client, $ans);
+        close $ctl_client;
+        $ctl_client = undef;
+    }
+    $ctl_op = undef;
+    $ctl_err = "";
+    $ctl_stats_left = 0;
+    %ctl_stats = ();
+}
+
+sub storage_one {
+    for my $n (@STORAGE) {
+        return $children{$n} if $children{$n} && $children{$n}{ready};
+    }
+    return;
+}
+
+sub ctl_ask_stats {
+    my ($name) = @_;
+    my @who = ();
+    push @who, "net" if $children{net} && $children{net}{ready};
+    for my $n (@STORAGE) {
+        push @who, $n if $children{$n} && $children{$n}{ready};
+    }
+    if (!@who) {
+        my $text = sysctl_text($name);
+        return defined $text ? $text : "err: unknown name\n";
+    }
+    $ctl_op = "stats";
+    $ctl_sysctl_arg = $name // "";
+    %ctl_stats = ();
+    $ctl_stats_left = 0;
+    for my $n (@who) {
+        $ctl_stats_left++ if imsg_send($children{$n}, Stash::MSG_CTL,
+            "counters", -1);
+    }
+    if ($ctl_stats_left <= 0) {
+        $ctl_op = undef;
+        my $text = sysctl_text($name);
+        return defined $text ? $text : "err: unknown name\n";
+    }
+    return undef;
+}
+
+sub ctl_send_acl {
+    my ($cmd) = @_;
+    if (!$children{acl} || !imsg_send($children{acl}, Stash::MSG_CTL, $cmd, -1)) {
+        Stash::wipe($cmd);
+        return "err: acl\n";
+    }
+    Stash::wipe($cmd);
+    $ctl_op = "acl";
+    return undef;
+}
+
+sub ctl_on_reply {
+    my ($src, $data) = @_;
+    $data //= "";
+    my $op = $ctl_op // "";
+    if ($op eq "stats" && $data =~ /\Acounters(?:\0|\z)/) {
+        my @f = split /\0/, $data;
+        shift @f;
+        for my $f (@f) {
+            next unless $f =~ /\A([A-Za-z0-9._]+)=([0-9]+)\z/;
+            $ctl_stats{$1} = ($ctl_stats{$1} // 0) + $2;
+        }
+        $ctl_stats_left--;
+        if ($ctl_stats_left <= 0) {
+            my $text = sysctl_text($ctl_sysctl_arg, \%ctl_stats);
+            ctl_finish(defined $text ? $text : "err: unknown name\n");
+        }
+        return;
+    }
+    if ($op eq "bucket-add" && $src eq "acl") {
+        if ($data !~ /\Aok\b/) {
+            ctl_finish($data);
+            return;
+        }
+        my $st = storage_one();
+        if (!$st || !imsg_send($st, Stash::MSG_CTL, "mkbucket\0$ctl_bucket", -1)) {
+            $ctl_op = "bucket-add-undo";
+            $ctl_err = "err: storage";
+            imsg_send($children{acl}, Stash::MSG_CTL,
+                "bucket-rm\0$ctl_store\0$ctl_bucket", -1);
+            return;
+        }
+        $ctl_op = "bucket-add-disk";
+        return;
+    }
+    if ($op eq "bucket-add-disk" && $src =~ /\Astorage/) {
+        if ($data =~ /\Aok\b/) {
+            ctl_finish("ok");
+            return;
+        }
+        $ctl_op = "bucket-add-undo";
+        $ctl_err = $data;
+        imsg_send($children{acl}, Stash::MSG_CTL,
+            "bucket-rm\0$ctl_store\0$ctl_bucket", -1);
+        return;
+    }
+    if ($op eq "bucket-add-undo" && $src eq "acl") {
+        ctl_finish($ctl_err);
+        return;
+    }
+    if ($op eq "bucket-rm-disk" && $src =~ /\Astorage/) {
+        if ($data =~ /\Aerr: not empty/) {
+            ctl_finish($data);
+            return;
+        }
+        if ($data =~ /\Aok\b/) {
+            $ctl_op = "bucket-rm-row";
+        } elsif ($data =~ /\Aerr: no such bucket/) {
+            $ctl_op = "bucket-rm-missing";
+        } else {
+            ctl_finish($data);
+            return;
+        }
+        imsg_send($children{acl}, Stash::MSG_CTL,
+            "bucket-rm\0$ctl_store\0$ctl_bucket", -1);
+        return;
+    }
+    if ($op eq "bucket-rm-row" && $src eq "acl") {
+        if ($data =~ /\Aok\b/ || $data =~ /unknown bucket/) {
+            ctl_finish("ok");
+            return;
+        }
+        ctl_finish($data);
+        return;
+    }
+    if ($op eq "bucket-rm-missing" && $src eq "acl") {
+        if ($data =~ /\Aok\b/) {
+            ctl_finish("ok");
+            return;
+        }
+        ctl_finish("err: unknown bucket");
+        return;
+    }
+    if ($src eq "acl" && ($op eq "acl" || $op eq "")) {
+        ctl_finish($data);
+    }
+}
+
+sub ctl_handle_line {
+    my ($line) = @_;
+    my $ans = eval { ctl_dispatch($line) };
+    my $err = $@;
+    Stash::wipe($line);
+    die $err if $err;
+    return $ans;
+}
+
+sub ctl_dispatch {
+    my ($line) = @_;
+    $line =~ s/\r?\n\z//;
+    my @w = split / /, $line;
+    if ($line eq "shutdown") {
+        $got_term = 1;
+        return "ok\n";
+    }
+    if (($w[0] // "") eq "sysctl") {
+        my $name = $w[1] // "";
+        if ($name ne "" && !$SYSCTL_NAME{$name}) {
+            return "err: unknown name\n";
+        }
+        if ($name =~ /\Aobjd\.proc\./ ||
+            $name eq "objd.net.requests" || $name eq "objd.net.denied") {
+            my $text = sysctl_text($name);
+            return "err: unknown name\n" if !defined $text;
+            return $text;
+        }
+        return ctl_ask_stats($name);
+    }
+    if (($w[0] // "") eq "key" && ($w[1] // "") eq "add" && @w == 4) {
+        return ctl_send_acl(join("\0", "add", $w[2], $w[3]));
+    }
+    if (($w[0] // "") eq "key" && ($w[1] // "") eq "rm" && @w == 3) {
+        return ctl_send_acl(join("\0", "rm", $w[2]));
+    }
+    if (($w[0] // "") eq "key" && ($w[1] // "") eq "list" && @w == 2) {
+        return ctl_send_acl("list");
+    }
+    if (($w[0] // "") eq "grant" && ($w[1] // "") eq "add") {
+        my $perm = $w[-1] // "";
+        if ($perm !~ /\A(?:read|write|readwrite|none)\z/) {
+            return "err: bad perm\n";
+        }
+        my ($key, $store, $bucket) = ("", "", "");
+        if (@w == 5) {
+            ($key, $store, $perm) = @w[2, 3, 4];
+        } elsif (@w == 6) {
+            ($key, $store, $bucket, $perm) = @w[2, 3, 4, 5];
+        } else {
+            return "err: unknown command\n";
+        }
+        return ctl_send_acl(join("\0", "grant-add", $key, $store, $bucket, $perm));
+    }
+    if (($w[0] // "") eq "grant" && ($w[1] // "") eq "rm") {
+        my ($key, $store, $bucket) = ("", "", "");
+        if (@w == 4) {
+            ($key, $store) = @w[2, 3];
+        } elsif (@w == 5) {
+            ($key, $store, $bucket) = @w[2, 3, 4];
+        } else {
+            return "err: unknown command\n";
+        }
+        return ctl_send_acl(join("\0", "grant-rm", $key, $store, $bucket));
+    }
+    if (($w[0] // "") eq "tenant" && ($w[1] // "") eq "add" && @w == 3) {
+        return ctl_send_acl(join("\0", "tenant-add", $w[2]));
+    }
+    if (($w[0] // "") eq "tenant" && ($w[1] // "") eq "rm" && @w == 3) {
+        return ctl_send_acl(join("\0", "tenant-rm", $w[2]));
+    }
+    if (($w[0] // "") eq "subscription" && ($w[1] // "") eq "add" && @w == 4) {
+        return ctl_send_acl(join("\0", "sub-add", $w[2], $w[3]));
+    }
+    if (($w[0] // "") eq "subscription" && ($w[1] // "") eq "rm" && @w == 4) {
+        return ctl_send_acl(join("\0", "sub-rm", $w[2], $w[3]));
+    }
+    if (($w[0] // "") eq "store" && ($w[1] // "") eq "add" && @w == 4) {
+        return ctl_send_acl(join("\0", "store-add", $w[2], $w[3]));
+    }
+    if (($w[0] // "") eq "store" && ($w[1] // "") eq "rm" && @w == 4) {
+        return ctl_send_acl(join("\0", "store-rm", $w[2], $w[3]));
+    }
+    if (($w[0] // "") eq "bucket" && ($w[1] // "") eq "add" && @w == 4) {
+        $ctl_store = $w[2];
+        $ctl_bucket = $w[3];
+        my $ans = ctl_send_acl(join("\0", "bucket-add", $w[2], $w[3]));
+        $ctl_op = "bucket-add" if !defined $ans;
+        return $ans;
+    }
+    if (($w[0] // "") eq "bucket" && ($w[1] // "") eq "rm" && @w == 4) {
+        $ctl_store = $w[2];
+        $ctl_bucket = $w[3];
+        my $st = storage_one();
+        if (!$st || !imsg_send($st, Stash::MSG_CTL, "rmbucket\0$w[3]", -1)) {
+            return "err: storage\n";
+        }
+        $ctl_op = "bucket-rm-disk";
+        return undef;
+    }
+    return "err: unknown command\n";
+}
+
 sub startup {
+    prepare_state();
+    listen_ctl();
     for my $name (@CHILD_ORDER) {
         launch_child($name);
     }
@@ -1151,9 +1602,10 @@ if (!eval { startup(); 1 }) {
 $starting = 0;
 print "objd running (pid $$)\n";
 # stdio for the select loop; proc and exec to fork and exec a replacement
-# child. The exec'd child starts without a pledge and makes its own, so
-# the parent needs no unveil promise; the parent does not unveil itself.
-if (Stash::pledge("stdio proc exec sendfd recvfd") != 0) {
+# child. unix is the control socket, already bound. The exec'd child
+# starts without a pledge and makes its own, so the parent needs no
+# unveil promise; the parent does not unveil itself.
+if (Stash::pledge("stdio proc exec unix sendfd recvfd") != 0) {
     my $err = "pledge: $!";
     print STDERR "objd: $err\n";
     handshake_send($HS, "fail: $err\n");

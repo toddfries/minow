@@ -1,0 +1,108 @@
+.\" Copyright (c) 2025 Todd T. Fries <todd@fries.net>
+.\"
+.\" Permission to use, copy, modify, and distribute this software for any
+.\" purpose with or without fee is hereby granted, provided that the above
+.\" copyright notice and this permission notice appear in all copies.
+.\"
+.\" THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+.\" WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+.\" MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+.\" ANY SPECIAL, DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+.\" CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+.\" SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+.\" INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+.\" CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+.\" ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+.\" THE POSSIBILITY OF SUCH DAMAGE.
+.Dd $Mdocdate$
+.Dt OBJCTL 8
+.Os
+.Sh NAME
+.Nm objctl
+.Nd control the objd daemon
+.Sh SYNOPSIS
+.Nm objctl
+.Cm key gen
+.Nm objctl
+.Cm key add
+.Nm objctl
+.Cm key list
+.Nm objctl
+.Cm key rm Ar accesskey
+.Nm objctl
+.Cm sysctl
+.Op Ar name
+.Nm objctl
+.Cm shutdown
+.Nm objctl
+.Cm grant add Ar key Ar store Oo Ar bucket Oc Ar perm
+.Nm objctl
+.Cm grant rm Ar key Ar store Oo Ar bucket Oc
+.Nm objctl
+.Cm tenant add Ar name
+.Nm objctl
+.Cm tenant rm Ar name
+.Nm objctl
+.Cm subscription add Ar tenant Ar name
+.Nm objctl
+.Cm subscription rm Ar tenant Ar name
+.Nm objctl
+.Cm store add Ar subscription Ar name
+.Nm objctl
+.Cm store rm Ar subscription Ar name
+.Nm objctl
+.Cm bucket add Ar store Ar name
+.Nm objctl
+.Cm bucket rm Ar store Ar name
+.Sh DESCRIPTION
+.Nm
+is the admin program for
+.Xr objd 8 .
+Except for
+.Cm key gen ,
+it connects to the unix socket
+.Ev OBJD_CTL_SOCK
+.Pq default Pa /var/run/objd/ctl.sock
+when
+.Nm objd
+is root, otherwise a socket under the state directory .
+The peer must be root or the user
+.Nm objd
+dropped to.
+.Pp
+.Cm key gen
+prints an access key and a secret and does not contact the daemon.
+.Cm key add
+stores a new key while
+.Nm objd
+is running and prints the secret once.
+.Cm key list
+never prints a secret.
+.Cm sysctl
+prints a tree of counters.
+.Cm shutdown
+asks the parent to exit.
+.Pp
+A grant
+.Ar perm
+is
+.Cm read ,
+.Cm write ,
+.Cm readwrite ,
+or
+.Cm none .
+.Cm none
+on a bucket overrides a store-wide grant.
+.Sh FILES
+.Bl -tag -width /etc/minow/private/master.key
+.It Pa /etc/minow/minow.conf
+Bootstrap credentials.
+.It Pa /etc/minow/private/master.key
+Host wrapping key.
+Readable by root only.
+.Nm objd
+does not read this file after it drops privileges.
+.El
+.Sh SEE ALSO
+.Xr objd 8 ,
+.Xr minow.conf 5

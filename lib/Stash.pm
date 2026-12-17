@@ -78,6 +78,9 @@ use constant {
     MSG_CIRCUIT    => 10, # control for the shuttle circuit only.
                           # "GO"/"ON"/"OFF"/"LINK"/"NO". Object bytes
                           # ride the net<->shuttle socketpair, not this.
+    MSG_CTL        => 11, # objctl via the parent. Small fields, no
+                          # object bytes. acl answers; the parent
+                          # overwrites a payload that held a secret.
 };
 
 # Fixed 64-byte header at the front of every MSG_REQUEST (and, since the

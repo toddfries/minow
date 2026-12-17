@@ -37,6 +37,24 @@ static __thread void (*pub_pace)(size_t);
 static __thread int pub_store_file;
 static __thread char pub_file_sha[41];
 static __thread int64_t pub_verified;
+static uint64_t patrol_files_n;
+static uint64_t patrol_bytes_n;
+
+void
+stash_patrol_account(uint64_t bytes)
+{
+	patrol_files_n++;
+	patrol_bytes_n += bytes;
+}
+
+void
+stash_patrol_totals(uint64_t *files, uint64_t *bytes)
+{
+	if (files != NULL)
+		*files = patrol_files_n;
+	if (bytes != NULL)
+		*bytes = patrol_bytes_n;
+}
 
 static void
 publish_pace(size_t n)
@@ -860,6 +878,7 @@ patrol_case_empty(void)
 					    "patrol: read %s/%s bytes=%llu\n",
 					    bucket, key,
 					    (unsigned long long)(st.st_size - OBJV2_HDR));
+					stash_patrol_account((uint64_t)st.st_size - OBJV2_HDR);
 					memcpy(have, hdr + 12, 40);
 					have[40] = '\0';
 					if (memcmp(have, rh, 40) != 0) {
@@ -1046,6 +1065,7 @@ patrol_case_stale(void)
 				fprintf(stderr, "patrol: read %s/%s bytes=%llu\n",
 				    bucket, key,
 				    (unsigned long long)(st.st_size - OBJV2_HDR));
+				stash_patrol_account((uint64_t)st.st_size - OBJV2_HDR);
 				memcpy(have, hdr + 12, 40);
 				have[40] = '\0';
 				if (memcmp(have, rh, 40) != 0 ||

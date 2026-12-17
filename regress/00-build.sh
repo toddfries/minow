@@ -25,13 +25,12 @@ cd "$ROOT"
 
 # Check binaries exist in their respective obj/ subdirectories
 test -x parent/obj/objd
-test -x stashctl-dir/obj/stashctl
+test -x objctl-dir/objctl.pl
 test -f libstash/obj/libstash.a
 test -x net/obj/net
 test -x acl/obj/acl
 test -x storage/obj/storage
 test -x shuttle/obj/shuttle
 test -x log/obj/log
-test -x stashctl-dir/obj/stashctl
 
 echo "Build test passed"

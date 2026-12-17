@@ -4,12 +4,12 @@
 .include <bsd.own.mk>
 
 LIB=stash
-SRCS=sigv4.c checksum.c io.c meta.c crc64_nvme.c xxhash.c bufpool.c ops.c reply.c chunked.c circuit.c objv2.c catalog_sqlite.c publish.c
+SRCS=sigv4.c checksum.c io.c meta.c crc64_nvme.c xxhash.c bufpool.c ops.c reply.c chunked.c circuit.c objv2.c catalog_sqlite.c publish.c secretwrap.c globaldb.c
 INCS=stash.h crc64_nvme.h xxhash.h
 INCSDIR=${PREFIX}/include/minow
 
 CFLAGS+=-I/usr/local/include
-LDADD=-lcrypto -L/usr/local/lib -lsqlite3 -lpthread
+LDADD=-lcrypto -L/usr/local/lib -lsqlite3 -lpthread -lutil
 
 # FFI::Platypus is not installed, and this Perl is built without syscall.
 # stashglue.so exports boot_Stash; DynaLoader turns that into Perl subs.

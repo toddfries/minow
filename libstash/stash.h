@@ -280,6 +280,9 @@ int stash_object_remove(const char *bucket, const char *key);
 int stash_convert_one(void);
 int stash_catalog_boot(void);
 void stash_convert_start(void);
+/* Patrol byte accounting. storage reads the totals for objctl sysctl. */
+void stash_patrol_account(uint64_t bytes);
+void stash_patrol_totals(uint64_t *files, uint64_t *bytes);
 int stash_test_write_legacy(const char *bucket, const char *key,
     const void *data, size_t len);
 int stash_init_args(const char *data_dir, size_t buf_size, size_t pool_count,

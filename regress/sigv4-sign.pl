@@ -23,8 +23,10 @@ use strict;
 use warnings;
 use Digest::SHA qw(sha256_hex hmac_sha256 hmac_sha256_hex);
 
-my $ACCESS = "minow";
-my $SECRET = "change-me";
+my $ACCESS = $ENV{SIGN_ACCESS};
+$ACCESS = "minow" if !defined $ACCESS || $ACCESS eq "";
+my $SECRET = $ENV{SIGN_SECRET};
+$SECRET = "change-me" if !defined $SECRET || $SECRET eq "";
 
 sub string_to_sign {
     my ($datetime, $canonical) = @_;

@@ -145,6 +145,7 @@ my %circ_wait;   # "cid\0reqno" => pend, while the parent has not said ON
 my %circ_live;   # xfer id => state for the log line and the lock release
 my %circ_owner;  # shuttle fd => select handle (alias, not closed)
 my %circ_fh;     # fd => 1 while it is in the select set for the circuit
+my $accepts = 0;
 
 while (1) {
     expire_header_waits($sel);
@@ -184,6 +185,7 @@ while (1) {
                 sel => $sel,
             };
             $conn_by_id{$cid} = fileno($client);
+            $accepts++;
             print STDERR "net: $cid connect from "
                 . peer_text($client->peerhost, $client->peerport) . "\n";
             $pending_hdr{fileno($client)} = {
@@ -356,6 +358,15 @@ sub parent_message {
     my ($type, $payload, $fd) = @_;
     if (defined $type && $type == Stash::MSG_CIRCUIT) {
         circuit_ctrl($payload // "", $fd);
+        return;
+    }
+    if (defined $type && $type == Stash::MSG_CTL) {
+        POSIX::close($fd) if defined $fd && $fd >= 0;
+        my $reply = "err: unknown command";
+        if (($payload // "") eq "counters") {
+            $reply = join("\0", "counters", "objd.net.accepts=$accepts");
+        }
+        $IB->send(Stash::MSG_CTL, $reply, -1);
         return;
     }
     POSIX::close($fd) if defined $fd && $fd >= 0;

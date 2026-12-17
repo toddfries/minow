@@ -24,7 +24,7 @@ S3 when you share a clock. Bundles when you share a solar system.
 
 The parent answers small PUT, GET, HEAD, DELETE, LIST, and Range on
 `127.0.0.1:9000`. That path still copies object bytes through Perl and
-imsg. SigV4 is checked against the keys in `/etc/minow.conf` (see
+imsg. SigV4 is checked against the keys in `/etc/minow/minow.conf` (see
 Authentication). See the status block at the top of `PLAN.md`
 before adding a feature. Measure twice. Cut once. Run `regress` three times.
 
@@ -52,7 +52,7 @@ behavior.
 | MinOW | Package, README grin, what you tell a human. |
 | objd | Parent daemon. Forks the rest. |
 | libstash | C core: SigV4, checksums, I/O, sendfile. Later: EC, bundles. |
-| stashctl | Admin. Status, reload, no poetry. |
+| objctl | Admin. Keys, grants, sysctl. |
 
 A **cache** is a MinOW node with short RTT. A **depot** is a Deimos node
 that may not see peers for hours. v1 is a cache that is honest about
@@ -160,38 +160,40 @@ make -f Makefile.perl install
 | Path | What |
 |---|---|
 | `sbin/objd` | parent daemon |
-| `bin/stashctl`, `bin/minowctl` | admin tools |
+| `bin/objctl` | admin tool |
 | `libexec/objd/` | net, acl, storage, shuttle, log, and `StashSig.so` |
 | `lib/minow/stashglue.so` | C library loaded by `Stash.pm` |
 | `lib/libstash.a`, `include/minow/` | the C library and headers |
-| `man/man8/objd.8`, `man/man8/stashctl.8`, `man/man5/minow.conf.5` | manuals |
+| `man/man8/objd.8`, `man/man8/objctl.8`, `man/man5/minow.conf.5` | manuals |
 | Perl site library | `Stash.pm`, `ObjdPriv.pm` |
 | `/etc/rc.d/objd` | rc script, daemon path set from `PREFIX` |
 
-`/etc/minow.conf` is not installed. Create it by hand, mode 0600, root.
+`/etc/minow/minow.conf` is not installed. Create it by hand, mode 0600, root.
 
 ## Authentication
 
-Requests must be signed with AWS SigV4. The keys come from
-`/etc/minow.conf` (override with the `OBJD_CONF` environment variable),
+Requests must be signed with AWS SigV4. The bootstrap keys come from
+`/etc/minow/minow.conf` (override with the `OBJD_CONF` environment variable),
 one `credential=ACCESSKEY:SECRET` line per key, split at the first colon:
 
 ```
-# /etc/minow.conf
+# /etc/minow/minow.conf
 credential=AKIAEXAMPLE:long-random-secret
 ```
 
 ```
-install -m 600 -o root -g wheel /dev/null /etc/minow.conf
-vi /etc/minow.conf
+install -d -m 755 -o root -g wheel /etc/minow
+install -m 600 -o root -g wheel /dev/null /etc/minow/minow.conf
+vi /etc/minow/minow.conf
 ```
 
-acl reads the file as root before it drops privileges. If the file is
-missing or has no `credential=`, every request is refused; there is no
-default key. A file readable by group or other gets a warning on stderr.
-Restart objd after a change; SIGHUP does not reload it. Use the same
-`access_key_id` and `secret_access_key` in the rclone section above.
-A restarted acl (objd restarts any child that exits) uses the file as it was when objd started, so change it, then restart objd.
+acl reads the file as root before it drops privileges and imports each
+line into the global database if that access key is not already there.
+`objctl key add` inserts a key while objd is running. If the file is
+missing or has no `credential=`, every request is refused until a key
+is added; there is no default key. A file readable by group or other
+gets a warning on stderr. Use the same `access_key_id` and
+`secret_access_key` in the rclone section above.
 `regress/minow.conf` holds the test key (`minow` / `change-me`) that the
 regress scripts pass through `OBJD_CONF`.
 

@@ -92,12 +92,62 @@ Stash::pledge("stdio rpath wpath cpath flock inet recvfd") == 0
     or die "storage: pledge: $!";
 $IB->send(Stash::MSG_ACK, "R\0storage") == 1 or die "storage: ready: $!\n";
 
+my ($nputs, $ngets, $bytes_in, $bytes_out) = (0, 0, 0, 0);
+
+sub storage_ctl {
+    my ($body) = @_;
+    my ($op, $arg) = split /\0/, $body, 2;
+    $op //= "";
+    $arg //= "";
+    my $reply = "err: unknown command";
+    if ($op eq "counters") {
+        my ($pf, $pb) = Stash::patrol_totals();
+        $pf = 0 if !defined $pf;
+        $pb = 0 if !defined $pb;
+        $reply = join("\0", "counters",
+            "objd.store.puts=$nputs",
+            "objd.store.gets=$ngets",
+            "objd.store.bytes_in=$bytes_in",
+            "objd.store.bytes_out=$bytes_out",
+            "objd.patrol.files=$pf",
+            "objd.patrol.bytes=$pb");
+    } elsif ($op eq "mkbucket") {
+        my $rc = Stash::mkbucket($arg);
+        if (defined $rc && $rc == STASH_OK) {
+            $reply = "ok";
+        } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+            $reply = "err: invalid bucket";
+        } else {
+            $reply = "err: mkbucket";
+        }
+    } elsif ($op eq "rmbucket") {
+        my $rc = Stash::rmbucket($arg);
+        if (defined $rc && $rc == STASH_OK) {
+            $reply = "ok";
+        } elsif (defined $rc && $rc == STASH_ERR_EXISTS) {
+            $reply = "err: not empty";
+        } elsif (defined $rc && $rc == STASH_ERR_NOTFOUND) {
+            $reply = "err: no such bucket";
+        } elsif (defined $rc && $rc == STASH_ERR_INVAL) {
+            $reply = "err: invalid bucket";
+        } else {
+            $reply = "err: rmbucket";
+        }
+    }
+    $IB->send(Stash::MSG_CTL, $reply, -1);
+}
+
 while (1) {
     my ($mtype, $body, $cfd) = $IB->recv;
     last if !defined $mtype || $mtype < 0;
     if ($mtype == Stash::MSG_SHUTDOWN) {
         POSIX::close($cfd) if defined $cfd && $cfd >= 0;
         exit 0;
+    }
+    if ($mtype == Stash::MSG_CTL) {
+        POSIX::close($cfd) if defined $cfd && $cfd >= 0;
+        storage_ctl($body // "");
+        next;
     }
     if ($mtype == Stash::MSG_BODY) {
         print STDERR "storage: BODY frame rejected\n";
@@ -125,7 +175,7 @@ while (1) {
     my $t0 = Time::HiRes::time();
     Stash::resp_reset();
     Stash::conn_set_close($close_after);
-    my ($method, $bucket, $key) = split /\0/, $req, 4;
+    my ($method, $bucket, $key, $clen) = split /\0/, $req, 5;
     # Log the HTTP method, not the internal op name (LISTBUCKETS is GET /).
     my %verb = (LISTBUCKETS => "GET", LIST => "GET", MKBUCKET => "PUT",
         RMBUCKET => "DELETE", MPU_INIT => "POST", MPU_PART => "PUT",
@@ -146,6 +196,15 @@ while (1) {
         && !($has_body && $status >= 400)
         && !Stash::conn_is_close();
     my $ms = int((Time::HiRes::time() - $t0) * 1000);
+    if (($status // 0) >= 200 && $status < 300) {
+        if (($method // "") eq "PUT") {
+            $nputs++;
+            $bytes_in += ($clen =~ /\A[0-9]+\z/ ? $clen : 0);
+        } elsif (($method // "") eq "GET") {
+            $ngets++;
+            $bytes_out += ($bytes // 0);
+        }
+    }
     print STDERR "storage: " . Stash::req_label($cid, $reqno) . " "
         . Stash::log_clean($log_method, 16) . " " . obj_text($bucket, $key)
         . " " . ($status || "-") . " bytes=$bytes ms=$ms\n";

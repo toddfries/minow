@@ -53,10 +53,42 @@ my %cfg = map { split /=/, $_, 2 } grep { /=/ } split /\0/, $config;
 
 # Read the credentials while still root: /etc/minow.conf is 0600 root.
 # This has to come before the privilege drop below.
-my $conf_path = $ENV{OBJD_CONF} // "/etc/minow.conf";
+my $conf_path = $ENV{OBJD_CONF} // "/etc/minow/minow.conf";
 my %credentials = load_conf($conf_path);
+my $state_dir = $cfg{state_dir} // "";
+my $global_db = $state_dir ne "" ? "$state_dir/global.db" : "";
+{
+    my $mfd = $ENV{OBJD_MASTER_FD};
+    if (defined $mfd && $mfd =~ /\A[0-9]+\z/ && $global_db ne "" &&
+        open(my $mfh, "<&=", $mfd)) {
+        my $key = "";
+        my $n = read($mfh, $key, 32);
+        if (defined $n && $n == 32) {
+            if (Stash::global_open($global_db, $key) == 0) {
+                for my $ak (keys %credentials) {
+                    Stash::global_import($ak, $credentials{$ak});
+                    Stash::wipe($credentials{$ak});
+                }
+                $credentials{_global} = 1;
+            } else {
+                print STDERR "acl: global db open failed\n";
+            }
+            Stash::wipe($key);
+        }
+    }
+}
 
 my $user = $cfg{user} // "_stash";
+if ($credentials{_global} && $global_db ne "") {
+    chmod 0600, $global_db;
+    if ($> == 0) {
+        my @pw = getpwnam($user);
+        if (@pw) {
+            chown $pw[2], $pw[3], $global_db;
+            chown $pw[2], $pw[3], $state_dir if $state_dir ne "";
+        }
+    }
+}
 ObjdPriv::drop_privileges($user, "acl");
 
 print STDERR "acl: started\n";
@@ -66,11 +98,14 @@ print STDERR "acl: started\n";
 
 # FFI::Platypus is not installed. This .so is the libstash binding.
 load_sigv4();
-# acl needs no file after this point (the credentials and StashSig.so are
-# loaded): unveil nothing, then lock, before pledge drops the unveil promise.
-Stash::unveil("/", "") == 0 or die "acl: unveil: $!";
+# The global database stays open. The master key file does not: it was
+# read from the descriptor the parent passed, and the path is root-only.
+if ($state_dir ne "") {
+    Stash::unveil($state_dir, "rwc") == 0 or die "acl: unveil state: $!";
+}
 Stash::unveil() == 0 or die "acl: unveil lock: $!";
-Stash::pledge("stdio unix recvfd") == 0 or die "acl: pledge: $!";
+Stash::pledge("stdio unix recvfd rpath wpath cpath flock") == 0
+    or die "acl: pledge: $!";
 $IB->send(Stash::MSG_ACK, "R\0acl") == 1 or die "acl: ready: $!\n";
 
 use constant SKEW_MAX => 900;
@@ -114,6 +149,17 @@ while (1) {
     last if !defined $type || $type < 0;
     POSIX::close($fd) if defined $fd && $fd >= 0;
     last if $type == Stash::MSG_SHUTDOWN;
+    if ($type == Stash::MSG_CTL) {
+        my $reply = "err: no global db";
+        if ($credentials{_global}) {
+            $reply = Stash::global_ctl($payload // "") // "err: ctl";
+        }
+        $IB->send(Stash::MSG_CTL, $reply, -1);
+        if (defined $payload && $payload ne "") {
+            Stash::wipe($payload);
+        }
+        next;
+    }
     next unless $type == Stash::MSG_AUTH_REQ;
 
     # The request header carries the connection id and request number.
@@ -281,11 +327,26 @@ sub decide_auth {
         return;
     }
 
-    if (!exists $credentials{$access_key}) {
+    my $secret;
+    my ($bucket) = ($path // "") =~ m{\A/([^/]+)};
+    $bucket = "" if !defined $bucket;
+    if ($credentials{_global}) {
+        $secret = Stash::global_secret($access_key);
+        if (!defined $secret) {
+            reply_auth(0, "unknown key", \%logx);
+            return;
+        }
+        if (Stash::global_permit($access_key, $bucket, $method // "") != 0) {
+            Stash::wipe($secret);
+            reply_auth(0, "denied", \%logx);
+            return;
+        }
+    } elsif (!exists $credentials{$access_key}) {
         reply_auth(0, "unknown key", \%logx);
         return;
+    } else {
+        $secret = $credentials{$access_key};
     }
-    my $secret = $credentials{$access_key};
 
     if ($region ne "us-east-1" || $service ne "s3") {
         reply_auth(0, "bad scope", \%logx);
@@ -338,6 +399,9 @@ sub decide_auth {
     }
     my $rc = StashSig::verify($access_key, $secret, $region, $service,
                               $amz, $signed, $signature, $canon);
+    if ($credentials{_global}) {
+        Stash::wipe($secret);
+    }
     if ($rc != 0) {
         reply_auth(0, "signature", \%logx);
         return;

@@ -24,6 +24,7 @@
 #include "XSUB.h"
 
 #include "stash.h"
+#include "globaldb.h"
 
 #include <sys/types.h>
 #include <sys/queue.h>
@@ -56,6 +57,115 @@ hex16(const unsigned char *in, char *out)
 		out[i * 2 + 1] = hexd[in[i] & 0xf];
 	}
 	out[32] = '\0';
+}
+
+static XS(xs_global_open)
+{
+	dXSARGS;
+	const uint8_t *key;
+	STRLEN klen;
+	int rc;
+
+	if (items != 2)
+		croak("Usage: Stash::global_open(path, master_key)");
+	key = (const uint8_t *)SvPVbyte(ST(1), klen);
+	if (klen != 32) {
+		explicit_bzero((void *)key, klen);
+		croak("Stash::global_open: master key must be 32 bytes");
+	}
+	rc = global_open(SvPV_nolen(ST(0)), key);
+	explicit_bzero((void *)key, klen);
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_global_import)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 2)
+		croak("Usage: Stash::global_import(ak, sk)");
+	rc = global_import(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_global_secret)
+{
+	dXSARGS;
+	char buf[512];
+	int rc;
+
+	if (items != 1)
+		croak("Usage: Stash::global_secret(ak)");
+	rc = global_secret(SvPV_nolen(ST(0)), buf, sizeof buf);
+	if (rc != 0) {
+		explicit_bzero(buf, sizeof buf);
+		XSRETURN_UNDEF;
+	}
+	ST(0) = sv_2mortal(newSVpv(buf, 0));
+	explicit_bzero(buf, sizeof buf);
+	XSRETURN(1);
+}
+
+static XS(xs_global_permit)
+{
+	dXSARGS;
+	int rc;
+
+	if (items != 3)
+		croak("Usage: Stash::global_permit(ak, bucket, method)");
+	rc = global_permit(SvPV_nolen(ST(0)), SvPV_nolen(ST(1)),
+	    SvPV_nolen(ST(2)));
+	XSRETURN_IV(rc);
+}
+
+static XS(xs_global_ctl)
+{
+	dXSARGS;
+	STRLEN n;
+	const char *cmd;
+	char out[4096];
+
+	if (items != 1)
+		croak("Usage: Stash::global_ctl(cmd)");
+	cmd = SvPVbyte(ST(0), n);
+	if (global_ctl(cmd, n, out, sizeof out) != 0)
+		XSRETURN_UNDEF;
+	/* The command buffer may hold a secret. The caller wipes it. */
+	ST(0) = sv_2mortal(newSVpv(out, 0));
+	XSRETURN(1);
+}
+
+static XS(xs_wipe)
+{
+	dXSARGS;
+	SV *sv;
+	STRLEN n;
+	char *p;
+
+	if (items != 1)
+		croak("Usage: Stash::wipe(sv)");
+	sv = ST(0);
+	if (SvPOK(sv)) {
+		p = SvPV(sv, n);
+		if (p != NULL && n > 0)
+			explicit_bzero(p, n);
+		sv_setpvn(sv, "", 0);
+	}
+	XSRETURN_EMPTY;
+}
+
+static XS(xs_patrol_totals)
+{
+	dXSARGS;
+	uint64_t files = 0, bytes = 0;
+
+	(void)items;
+	stash_patrol_totals(&files, &bytes);
+	EXTEND(SP, 2);
+	ST(0) = sv_2mortal(newSVuv(files));
+	ST(1) = sv_2mortal(newSVuv(bytes));
+	XSRETURN(2);
 }
 
 static XS(xs_ping)
@@ -1216,6 +1326,13 @@ XS(boot_Stash)
 {
 	dXSARGS;
 	(void)items;
+	newXS("Stash::global_open", xs_global_open, __FILE__);
+	newXS("Stash::global_import", xs_global_import, __FILE__);
+	newXS("Stash::global_secret", xs_global_secret, __FILE__);
+	newXS("Stash::global_permit", xs_global_permit, __FILE__);
+	newXS("Stash::global_ctl", xs_global_ctl, __FILE__);
+	newXS("Stash::wipe", xs_wipe, __FILE__);
+	newXS("Stash::patrol_totals", xs_patrol_totals, __FILE__);
 	newXS("Stash::ping", xs_ping, __FILE__);
 	newXS("Stash::init", xs_init, __FILE__);
 	newXS("Stash::Imsg::new", xs_imsg_new, __FILE__);

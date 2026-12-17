@@ -53,8 +53,6 @@ minow_build:
 	cd storage && $(BSDMAKE) obj && $(BSDMAKE) all
 	cd shuttle && $(BSDMAKE) obj && $(BSDMAKE) all
 	cd log && $(BSDMAKE) obj && $(BSDMAKE) all
-	cd stashctl-dir && $(BSDMAKE) obj && $(BSDMAKE) all
-	cd minowctl-dir && $(BSDMAKE) obj && $(BSDMAKE) all
 
 install :: minow_install
 
@@ -69,8 +67,7 @@ minow_install: minow_build
 	install -d -m 755 $(DESTDIR)$(INSTALLSITELIB)/auto/Stash
 	install -d -m 755 $(DESTDIR)/etc/rc.d
 	install -m 555 parent/obj/objd $(DESTDIR)$(SITEPREFIX)/sbin/objd
-	install -m 555 stashctl-dir/obj/stashctl $(DESTDIR)$(SITEPREFIX)/bin/stashctl
-	install -m 555 minowctl-dir/obj/minowctl $(DESTDIR)$(SITEPREFIX)/bin/minowctl
+	install -m 555 objctl-dir/objctl.pl $(DESTDIR)$(SITEPREFIX)/bin/objctl
 	install -m 555 net/obj/net $(DESTDIR)$(SITEPREFIX)/libexec/objd/net
 	install -m 555 storage/obj/storage $(DESTDIR)$(SITEPREFIX)/libexec/objd/storage
 	install -m 555 shuttle/obj/shuttle $(DESTDIR)$(SITEPREFIX)/libexec/objd/shuttle
@@ -90,6 +87,7 @@ minow_install: minow_build
 	install -m 444 libstash/catalog.h $(DESTDIR)$(SITEPREFIX)/include/minow/catalog.h
 	install -m 444 parent/objd.8 $(DESTDIR)$(SITEPREFIX)/man/man8/objd.8
 	install -m 444 stashctl-dir/stashctl.8 $(DESTDIR)$(SITEPREFIX)/man/man8/stashctl.8
+	install -m 444 objctl-dir/objctl.8 $(DESTDIR)$(SITEPREFIX)/man/man8/objctl.8
 	install -m 444 parent/minow.conf.5 $(DESTDIR)$(SITEPREFIX)/man/man5/minow.conf.5
 	sed 's|@PREFIX@|$(SITEPREFIX)|g' etc/rc.d/objd > $(DESTDIR)/etc/rc.d/objd
 	chmod 555 $(DESTDIR)/etc/rc.d/objd

@@ -296,9 +296,18 @@ to that file instead of calling
 .Bl -tag -width /var/minow
 .It Pa /var/minow
 Default data directory. Objects are under buckets/<bucket>/ and each catalog is dbs/<bucket>.db
+.It Pa /etc/minow/minow.conf
+Bootstrap credentials.
+.It Pa /etc/minow/private/master.key
+Host key that wraps S3 secrets. Mode 0400, owner root.
+.It Pa /var/minow/_objd/global.db
+Principals and grants. Mode 0600, owner the daemon user.
 .It Pa /var/run/objd/ctl.sock
 Control socket for
-.Xr stashctl 8
+.Xr objctl 8 .
+Mode 0600. The peer must be root or the user
+.Nm
+dropped to.
 .El
 .Sh EXAMPLES
 Start the daemon in foreground:
@@ -310,7 +319,7 @@ Start via rcctl(8):
 .Dl $ rcctl enable objd
 .Dl $ rcctl start objd
 .Sh SEE ALSO
-.Xr stashctl 8 ,
+.Xr objctl 8 ,
 .Xr minow.conf 5 ,
 .Xr rclone 1 ,
 .Xr libstash 3

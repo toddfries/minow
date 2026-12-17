@@ -36,7 +36,7 @@
 .Nm minow.conf
 .Nd MinOW configuration file
 .Sh SYNOPSIS
-.Nm /etc/minow.conf
+.Nm /etc/minow/minow.conf
 .Sh DESCRIPTION
 The
 .Nm minow.conf
@@ -162,7 +162,7 @@ Default: 1
 .El
 .Sh EXAMPLES
 .Pp
-.Dl # /etc/minow.conf
+.Dl # /etc/minow/minow.conf
 .Dl credential = AKIAEXAMPLE:long-random-secret
 .Dl credential = backup:another-secret
 .Sh ENVIRONMENT
@@ -174,7 +174,7 @@ at present.
 .It Ev OBJD_CONF
 Path of the configuration file.
 Default:
-.Pa /etc/minow.conf
+.Pa /etc/minow/minow.conf
 .It Ev OBJD_LISTEN
 Equivalent to
 .Ic listen
@@ -199,15 +199,20 @@ If set, run
 in foreground.
 .El
 .Sh FILES
-.Bl -tag -width /etc/minow.conf
-.It Pa /etc/minow.conf
+.Bl -tag -width /etc/minow/private/master.key
+.It Pa /etc/minow/minow.conf
 Default configuration file location.
 Create it with
-.Ql install -m 600 -o root -g wheel /dev/null /etc/minow.conf
+.Ql install -m 600 -o root -g wheel /dev/null /etc/minow/minow.conf
+.It Pa /etc/minow/private/master.key
+32 random bytes, mode 0400, owner root.
+objd creates this on first start.
+It wraps S3 secrets in the global database.
+It is not an access key.
 .El
 .Sh SEE ALSO
 .Xr objd 8 ,
-.Xr stashctl 8
+.Xr objctl 8
 .Sh HISTORY
 The
 .Nm minow.conf
