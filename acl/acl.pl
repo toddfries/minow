@@ -89,6 +89,10 @@ if ($credentials{_global} && $global_db ne "") {
         }
     }
 }
+# The build tree's obj/ is often mode 0770 and owned by the person who
+# ran make. _stash cannot search it. Load the verifier while this
+# process can still read the file; the mapping survives the drop.
+load_sigv4();
 ObjdPriv::drop_privileges($user, "acl");
 
 if (!%credentials) {
@@ -101,8 +105,6 @@ print STDERR "acl: started\n";
 # %credentials (access key -> secret) comes from load_conf above.
 # Unknown keys never reach HMAC. With none loaded every request is denied.
 
-# FFI::Platypus is not installed. This .so is the libstash binding.
-load_sigv4();
 # The global database stays open. The master key file does not: it was
 # read from the descriptor the parent passed, and the path is root-only.
 if ($state_dir ne "") {
@@ -248,11 +250,12 @@ sub load_conf {
 }
 
 sub load_sigv4 {
+    my @try = ("$Bin/obj/StashSig.so", "$Bin/StashSig.so");
     my $path;
-    for my $p ("$Bin/obj/StashSig.so", "$Bin/StashSig.so") {
+    for my $p (@try) {
         if (-f $p) { $path = $p; last; }
     }
-    die "acl: StashSig.so not found\n" unless $path;
+    die "acl: StashSig.so not found (tried @try)\n" unless $path;
     my $lib = DynaLoader::dl_load_file($path, 0)
         or die "acl: dlopen $path: " . DynaLoader::dl_error() . "\n";
     my $sym = DynaLoader::dl_find_symbol($lib, "boot_StashSig")
